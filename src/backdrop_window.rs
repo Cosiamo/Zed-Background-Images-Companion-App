@@ -1,5 +1,5 @@
-use crate::config::{AppConfig, RgbColor};
-use crate::renderer::{compute_cover_layout, PreparedImage, RectF};
+use crate::config::{AppConfig, FitMode, RgbColor};
+use crate::renderer::{compute_draw_layout, PreparedImage, RectF};
 use std::ffi::c_void;
 use std::ptr;
 use std::sync::Once;
@@ -44,6 +44,7 @@ struct D2dPaintState {
     img_h: u32,
     bg_color: RgbColor,
     image_opacity: f32,
+    fit_mode: FitMode,
 }
 
 impl D2dPaintState {
@@ -57,6 +58,7 @@ impl D2dPaintState {
             img_h: 0,
             bg_color: config.background_rgb(),
             image_opacity: config.image_opacity,
+            fit_mode: config.fit_mode,
         }
     }
 
@@ -198,11 +200,12 @@ impl D2dPaintState {
 
             if let Some(bmp) = &self.bitmap {
                 if self.image_opacity > 0.001 && self.img_w > 0 && self.img_h > 0 {
-                    let layout = compute_cover_layout(
+                    let layout = compute_draw_layout(
                         self.img_w as f32,
                         self.img_h as f32,
                         cw as f32,
                         ch as f32,
+                        self.fit_mode,
                     );
                     let src = to_d2d_rect(layout.src);
                     let dst = to_d2d_rect(layout.dst);
@@ -414,11 +417,13 @@ impl BackdropWindow {
             let state = &mut *self.paint_state;
             let changed = state.bg_color != bg
                 || (state.image_opacity - config.image_opacity).abs() > 1e-4
+                || state.fit_mode != config.fit_mode
                 || state.bitmap_generation != wanted_gen
                 || (image.is_some() && state.bitmap.is_none());
 
             state.bg_color = bg;
             state.image_opacity = config.image_opacity;
+            state.fit_mode = config.fit_mode;
             changed
         }
     }
@@ -443,6 +448,7 @@ impl BackdropWindow {
             let state = &mut *self.paint_state;
             state.bg_color = config.background_rgb();
             state.image_opacity = config.image_opacity;
+            state.fit_mode = config.fit_mode;
 
             state.sync_resources(self.hwnd, cw, ch, image);
             if !state.draw_frame(self.hwnd) {

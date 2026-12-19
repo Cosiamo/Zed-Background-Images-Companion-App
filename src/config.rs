@@ -1,4 +1,47 @@
+use std::fmt;
 use std::path::PathBuf;
+use std::str::FromStr;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FitMode {
+    Cover,
+    Contain,
+    Fill,
+    Center,
+}
+
+impl Default for FitMode {
+    fn default() -> Self {
+        FitMode::Cover
+    }
+}
+
+impl fmt::Display for FitMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            FitMode::Cover => write!(f, "cover"),
+            FitMode::Contain => write!(f, "contain"),
+            FitMode::Fill => write!(f, "fill"),
+            FitMode::Center => write!(f, "center"),
+        }
+    }
+}
+
+impl FromStr for FitMode {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "cover" => Ok(FitMode::Cover),
+            "contain" => Ok(FitMode::Contain),
+            "fill" | "stretch" => Ok(FitMode::Fill),
+            "center" => Ok(FitMode::Center),
+            other => Err(format!(
+                "invalid fit mode '{other}' (expected: cover, contain, fill, center)"
+            )),
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RgbColor {
@@ -59,6 +102,7 @@ fn default_target_processes() -> Vec<String> {
 pub struct AppConfig {
     pub enabled: bool,
     pub image_path: Option<PathBuf>,
+    pub fit_mode: FitMode,
     /// Blend strength of the background image over `background_color` (0.0 to 1.0).
     pub image_opacity: f32,
     /// Base fallback & dimming tint color in hex (e.g. `#1e1e2e`).
@@ -72,6 +116,7 @@ impl Default for AppConfig {
         Self {
             enabled: true,
             image_path: None,
+            fit_mode: FitMode::default(),
             image_opacity: default_image_opacity(),
             background_color: default_background_color(),
             target_processes: default_target_processes(),
