@@ -1,8 +1,9 @@
 use crate::config::{AppConfig, FitMode, RgbColor};
 use crate::renderer::{compute_draw_layout, PreparedImage, RectF};
+use std::cell::RefCell;
 use std::ffi::c_void;
 use std::ptr;
-use std::sync::Once;
+use std::sync::OnceLock;
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{
     BOOL, COLORREF, D2DERR_RECREATE_TARGET, HWND, LPARAM, LRESULT, RECT, WPARAM,
@@ -35,7 +36,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 const BACKDROP_CLASS_NAME: PCWSTR = w!("ZedBackdropOverlayWindow");
 
-static REGISTER_BACKDROP_CLASS: Once = Once::new();
+static REGISTER_BACKDROP_CLASS: OnceLock<Result<(), String>> = OnceLock::new();
 
 pub fn create_d2d_factory() -> Result<ID2D1Factory, String> {
     unsafe { D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None) }
@@ -242,7 +243,7 @@ impl D2dPaintState {
 
 pub struct BackdropWindow {
     hwnd: HWND,
-    paint_state: *mut D2dPaintState,
+    paint_state: *mut RefCell<D2dPaintState>,
     visible: bool,
     last_rect: Option<RECT>,
     last_rounded: Option<bool>,
@@ -287,7 +288,9 @@ impl BackdropWindow {
 
         disable_dwm_transitions(hwnd);
 
-        let paint_state = Box::into_raw(Box::new(D2dPaintState::new(factory, config)));
+        let paint_state = Box::into_raw(Box::new(RefCell::new(D2dPaintState::new(
+            factory, config,
+        ))));
         unsafe {
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, paint_state as isize);
         }
@@ -484,19 +487,18 @@ impl BackdropWindow {
     fn update_paint_params(&mut self, image: Option<&PreparedImage>, config: &AppConfig) -> bool {
         let bg = config.background_rgb();
         let wanted_gen = image.map(|i| i.generation).unwrap_or(0);
-        unsafe {
-            let state = &mut *self.paint_state;
-            let changed = state.bg_color != bg
-                || (state.image_opacity - config.image_opacity).abs() > 1e-4
-                || state.fit_mode != config.fit_mode
-                || state.bitmap_generation != wanted_gen
-                || (image.is_some() && state.bitmap.is_none());
+        let state_cell = unsafe { &*self.paint_state };
+        let mut state = state_cell.borrow_mut();
+        let changed = state.bg_color != bg
+            || (state.image_opacity - config.image_opacity).abs() > 1e-4
+            || state.fit_mode != config.fit_mode
+            || state.bitmap_generation != wanted_gen
+            || (image.is_some() && state.bitmap.is_none());
 
-            state.bg_color = bg;
-            state.image_opacity = config.image_opacity;
-            state.fit_mode = config.fit_mode;
-            changed
-        }
+        state.bg_color = bg;
+        state.image_opacity = config.image_opacity;
+        state.fit_mode = config.fit_mode;
+        changed
     }
 
     fn paint_now(&mut self, image: Option<&PreparedImage>, config: &AppConfig) {
@@ -515,18 +517,19 @@ impl BackdropWindow {
             (1, 1)
         };
 
-        unsafe {
-            let state = &mut *self.paint_state;
-            state.bg_color = config.background_rgb();
-            state.image_opacity = config.image_opacity;
-            state.fit_mode = config.fit_mode;
+        let state_cell = unsafe { &*self.paint_state };
+        let mut state = state_cell.borrow_mut();
+        state.bg_color = config.background_rgb();
+        state.image_opacity = config.image_opacity;
+        state.fit_mode = config.fit_mode;
 
+        state.sync_resources(self.hwnd, cw, ch, image);
+        if !state.draw_frame(self.hwnd) {
+            // Render target was lost (e.g. GPU reset/display switch); recreate and retry once.
             state.sync_resources(self.hwnd, cw, ch, image);
-            if !state.draw_frame(self.hwnd) {
-                // Render target was lost (e.g. GPU reset/display switch); recreate and retry once.
-                state.sync_resources(self.hwnd, cw, ch, image);
-                let _ = state.draw_frame(self.hwnd);
-            }
+            let _ = state.draw_frame(self.hwnd);
+        }
+        unsafe {
             let _ = ValidateRect(self.hwnd, None);
         }
     }
@@ -587,35 +590,25 @@ fn apply_corner_preference(hwnd: HWND, rounded: bool) {
 }
 
 fn ensure_class_registered() -> Result<(), String> {
-    let mut register_err: Option<String> = None;
+    REGISTER_BACKDROP_CLASS
+        .get_or_init(|| {
+            let hinstance = unsafe { GetModuleHandleW(None) }
+                .map_err(|e| format!("GetModuleHandleW failed: {e}"))?;
 
-    REGISTER_BACKDROP_CLASS.call_once(|| {
-        let hinstance = match unsafe { GetModuleHandleW(None) } {
-            Ok(h) => h,
-            Err(e) => {
-                register_err = Some(format!("GetModuleHandleW failed: {e}"));
-                return;
+            let wc = WNDCLASSEXW {
+                cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+                lpfnWndProc: Some(backdrop_wnd_proc),
+                hInstance: hinstance.into(),
+                lpszClassName: BACKDROP_CLASS_NAME,
+                ..Default::default()
+            };
+
+            if unsafe { RegisterClassExW(&wc) } == 0 {
+                return Err("RegisterClassExW for backdrop window failed".to_string());
             }
-        };
-
-        let wc = WNDCLASSEXW {
-            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
-            lpfnWndProc: Some(backdrop_wnd_proc),
-            hInstance: hinstance.into(),
-            lpszClassName: BACKDROP_CLASS_NAME,
-            ..Default::default()
-        };
-
-        if unsafe { RegisterClassExW(&wc) } == 0 {
-            register_err = Some("RegisterClassExW for backdrop window failed".to_string());
-        }
-    });
-
-    if let Some(err) = register_err {
-        Err(err)
-    } else {
-        Ok(())
-    }
+            Ok(())
+        })
+        .clone()
 }
 
 unsafe extern "system" fn backdrop_wnd_proc(
@@ -633,9 +626,11 @@ unsafe extern "system" fn backdrop_wnd_proc(
             let mut ps = PAINTSTRUCT::default();
             let hdc = BeginPaint(hwnd, &mut ps);
             if !hdc.is_invalid() {
-                let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut D2dPaintState;
+                let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<D2dPaintState>;
                 if !ptr.is_null() {
-                    let _ = (*ptr).draw_frame(hwnd);
+                    if let Ok(mut state) = (*ptr).try_borrow_mut() {
+                        let _ = state.draw_frame(hwnd);
+                    }
                 }
                 let _ = EndPaint(hwnd, &ps);
             }
