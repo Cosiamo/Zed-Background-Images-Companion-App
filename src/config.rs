@@ -138,6 +138,10 @@ pub struct AppConfig {
     #[serde(default = "default_image_opacity")]
     pub image_opacity: f32,
 
+    /// Blur radius in pixels (0 = disabled, max 40).
+    #[serde(default)]
+    pub blur_radius: u32,
+
     /// Base fallback & dimming tint color in hex (e.g. `#1e1e2e`).
     #[serde(default = "default_background_color")]
     pub background_color: String,
@@ -154,6 +158,7 @@ impl Default for AppConfig {
             image_path: None,
             fit_mode: FitMode::default(),
             image_opacity: default_image_opacity(),
+            blur_radius: 0,
             background_color: default_background_color(),
             target_processes: default_target_processes(),
         }
@@ -166,6 +171,8 @@ impl AppConfig {
             self.image_opacity = default_image_opacity();
         }
         self.image_opacity = self.image_opacity.clamp(0.0, 1.0);
+
+        self.blur_radius = self.blur_radius.min(40);
 
         if RgbColor::parse_hex(&self.background_color).is_none() {
             self.background_color = default_background_color();
