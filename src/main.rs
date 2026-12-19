@@ -12,7 +12,7 @@ use crate::config::{AppConfig, CliOptions, LayeredConfig};
 use crate::renderer::PreparedImage;
 use crate::tracker::WindowTracker;
 use crate::tray::{TrayCommand, TrayIcon, WM_TRAY_ICON};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{
@@ -28,9 +28,10 @@ use windows::Win32::UI::HiDpi::{
 use windows::Win32::UI::Shell::{NINF_KEY, NIN_SELECT};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, KillTimer,
-    PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SetTimer, TranslateMessage,
-    CHILDID_SELF, MSG, OBJID_WINDOW, WINDOW_EX_STYLE, WM_COMMAND, WM_CONTEXTMENU, WM_DESTROY,
-    WM_LBUTTONDBLCLK, WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW, WS_OVERLAPPED,
+    PostMessageW, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SetTimer,
+    TranslateMessage, CHILDID_SELF, MSG, OBJID_WINDOW, WINDOW_EX_STYLE, WM_CLOSE, WM_COMMAND,
+    WM_CONTEXTMENU, WM_DESTROY, WM_LBUTTONDBLCLK, WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW,
+    WS_OVERLAPPED,
 };
 
 const CONTROLLER_CLASS_NAME: PCWSTR = w!("ZedBackdropControllerWindow");
@@ -44,6 +45,28 @@ const TIMER_DRAG_MS: u32 = 8; // ~120 Hz tight sync during active drag/resize on
 
 thread_local! {
     static APP: RefCell<Option<AppState>> = const { RefCell::new(None) };
+    static DIALOG_OPEN: Cell<bool> = const { Cell::new(false) };
+}
+
+struct DialogOpenGuard;
+
+impl DialogOpenGuard {
+    fn try_acquire() -> Option<Self> {
+        DIALOG_OPEN.with(|flag| {
+            if flag.get() {
+                None
+            } else {
+                flag.set(true);
+                Some(Self)
+            }
+        })
+    }
+}
+
+impl Drop for DialogOpenGuard {
+    fn drop(&mut self) {
+        DIALOG_OPEN.with(|flag| flag.set(false));
+    }
 }
 
 struct AppState {
@@ -256,7 +279,9 @@ impl AppState {
                 }
             },
             TrayCommand::Exit => unsafe {
-                let _ = DestroyWindow(self.controller_hwnd);
+                // Post WM_CLOSE asynchronously so APP.borrow_mut() is released before
+                // WM_DESTROY tears down the tray icon and WinEvent hooks while controller_hwnd is still alive.
+                let _ = PostMessageW(self.controller_hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
             },
         }
     }
@@ -593,7 +618,8 @@ unsafe extern "system" fn controller_wnd_proc(
                     })
                 });
                 if let Some((cfg, count)) = snapshot {
-                    tray::show_context_menu(hwnd, &cfg, count, anchor);
+                    let dialog_open = DIALOG_OPEN.with(|flag| flag.get());
+                    tray::show_context_menu(hwnd, &cfg, count, anchor, dialog_open);
                 }
             } else if tray_event == WM_LBUTTONDBLCLK {
                 dispatch_command(TrayCommand::ChooseImage);
@@ -604,6 +630,12 @@ unsafe extern "system" fn controller_wnd_proc(
             let cmd_id = wparam.0 & 0xFFFF;
             if let Some(cmd) = TrayCommand::from_id(cmd_id) {
                 dispatch_command(cmd);
+            }
+            LRESULT(0)
+        }
+        WM_CLOSE => {
+            if !DIALOG_OPEN.with(|flag| flag.get()) {
+                let _ = DestroyWindow(hwnd);
             }
             LRESULT(0)
         }
@@ -625,6 +657,9 @@ unsafe extern "system" fn controller_wnd_proc(
 /// Dispatches tray commands without holding `APP` borrowed across modal dialogs (like IFileOpenDialog).
 fn dispatch_command(cmd: TrayCommand) {
     if cmd == TrayCommand::ChooseImage {
+        let Some(_dialog_guard) = DialogOpenGuard::try_acquire() else {
+            return;
+        };
         let owner = APP.with(|cell| {
             cell.try_borrow()
                 .ok()
@@ -648,6 +683,10 @@ fn dispatch_command(cmd: TrayCommand) {
                 diagnostics::show_warning_dialog("Zed Backdrop — File Picker Error", &err);
             }
         }
+        return;
+    }
+
+    if cmd == TrayCommand::Exit && DIALOG_OPEN.with(|flag| flag.get()) {
         return;
     }
 
