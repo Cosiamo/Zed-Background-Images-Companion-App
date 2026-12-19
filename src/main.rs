@@ -7,7 +7,7 @@ mod renderer;
 mod tracker;
 mod tray;
 
-use crate::config::{AppConfig, CliOptions};
+use crate::config::{AppConfig, CliOptions, LayeredConfig};
 use crate::renderer::PreparedImage;
 use crate::tracker::WindowTracker;
 use crate::tray::{TrayCommand, TrayIcon, WM_TRAY_ICON};
@@ -45,7 +45,7 @@ thread_local! {
 struct AppState {
     controller_hwnd: HWND,
     config_path: PathBuf,
-    config: AppConfig,
+    config: LayeredConfig,
     prepared_image: Option<PreparedImage>,
     image_generation: u64,
     tracker: WindowTracker,
@@ -55,22 +55,24 @@ struct AppState {
 }
 
 impl AppState {
+    fn effective_config(&self) -> &AppConfig {
+        self.config.effective()
+    }
+
     fn load_configured_image(&mut self) {
         self.image_generation = self.image_generation.wrapping_add(1).max(1);
-        self.prepared_image = match &self.config.image_path {
+        let cfg = self.config.effective();
+        self.prepared_image = match &cfg.image_path {
             Some(path) => {
-                match PreparedImage::load_and_prepare(
-                    path,
-                    self.config.blur_radius,
-                    self.image_generation,
-                ) {
+                match PreparedImage::load_and_prepare(path, cfg.blur_radius, self.image_generation)
+                {
                     Ok(img) => {
                         eprintln!(
                             "[zed-backdrop] prepared image: {} ({}x{}, blur={}px)",
                             path.display(),
                             img.width,
                             img.height,
-                            self.config.blur_radius
+                            cfg.blur_radius
                         );
                         Some(img)
                     }
@@ -85,17 +87,17 @@ impl AppState {
     }
 
     fn save_config(&self) {
-        if let Err(err) = self.config.save(&self.config_path) {
+        if let Err(err) = self.config.save_file(&self.config_path) {
             eprintln!("[zed-backdrop] {err}");
         }
     }
 
     fn tooltip_text(&self) -> String {
-        if !self.config.enabled {
+        let cfg = self.effective_config();
+        if !cfg.enabled {
             return "Zed Backdrop (Paused)".to_string();
         }
-        let img_label = self
-            .config
+        let img_label = cfg
             .image_path
             .as_ref()
             .and_then(|p| p.file_name())
@@ -121,7 +123,7 @@ impl AppState {
     }
 
     fn update_idle_timer(&mut self) {
-        let desired_ms = if self.config.enabled && self.tracker.tracked_count() > 0 {
+        let desired_ms = if self.effective_config().enabled && self.tracker.tracked_count() > 0 {
             TIMER_IDLE_ACTIVE_MS
         } else {
             TIMER_IDLE_EMPTY_MS
@@ -135,12 +137,12 @@ impl AppState {
     }
 
     fn apply_image_path(&mut self, path: PathBuf) {
-        self.config.image_path = Some(path);
-        self.config.enabled = true;
+        self.config.set_image_path(Some(path));
+        self.config.set_enabled(true);
         self.load_configured_image();
         self.save_config();
-        self.tracker
-            .rerender_all(self.prepared_image.as_ref(), &self.config);
+        let cfg = self.effective_config().clone();
+        self.tracker.rerender_all(self.prepared_image.as_ref(), &cfg);
         self.refresh_tray_tooltip();
     }
 
@@ -150,20 +152,21 @@ impl AppState {
                 // Handled in `dispatch_command` so APP is not borrowed across the modal dialog.
             }
             TrayCommand::ClearImage => {
-                self.config.image_path = None;
+                self.config.set_image_path(None);
                 self.prepared_image = None;
                 self.image_generation = self.image_generation.wrapping_add(1).max(1);
                 self.save_config();
-                self.tracker
-                    .rerender_all(self.prepared_image.as_ref(), &self.config);
+                let cfg = self.effective_config().clone();
+                self.tracker.rerender_all(self.prepared_image.as_ref(), &cfg);
                 self.refresh_tray_tooltip();
             }
             TrayCommand::ToggleEnabled => {
-                self.config.enabled = !self.config.enabled;
+                let next_enabled = !self.effective_config().enabled;
+                self.config.set_enabled(next_enabled);
                 self.save_config();
-                if self.config.enabled {
-                    self.tracker
-                        .rerender_all(self.prepared_image.as_ref(), &self.config);
+                let cfg = self.effective_config().clone();
+                if cfg.enabled {
+                    self.tracker.rerender_all(self.prepared_image.as_ref(), &cfg);
                 } else {
                     self.set_drag_timer(false);
                     self.tracker.hide_all();
@@ -172,25 +175,25 @@ impl AppState {
                 self.update_idle_timer();
             }
             TrayCommand::SetFit(mode) => {
-                self.config.fit_mode = mode;
+                self.config.set_fit_mode(mode);
                 self.save_config();
                 // Pure GPU redraw — no image reload or re-upload needed.
-                self.tracker
-                    .rerender_all(self.prepared_image.as_ref(), &self.config);
+                let cfg = self.effective_config().clone();
+                self.tracker.rerender_all(self.prepared_image.as_ref(), &cfg);
             }
             TrayCommand::SetOpacityPct(pct) => {
-                self.config.image_opacity = (pct as f32 / 100.0).clamp(0.0, 1.0);
+                self.config.set_image_opacity(pct as f32 / 100.0);
                 self.save_config();
                 // Pure GPU redraw — no image reload or re-upload needed.
-                self.tracker
-                    .rerender_all(self.prepared_image.as_ref(), &self.config);
+                let cfg = self.effective_config().clone();
+                self.tracker.rerender_all(self.prepared_image.as_ref(), &cfg);
             }
             TrayCommand::SetBlur(radius) => {
-                self.config.blur_radius = radius.min(40);
+                self.config.set_blur_radius(radius);
                 self.load_configured_image();
                 self.save_config();
-                self.tracker
-                    .rerender_all(self.prepared_image.as_ref(), &self.config);
+                let cfg = self.effective_config().clone();
+                self.tracker.rerender_all(self.prepared_image.as_ref(), &cfg);
             }
             TrayCommand::OpenConfig => {
                 if !self.config_path.exists() {
@@ -199,17 +202,19 @@ impl AppState {
                 tray::open_file_in_shell(&self.config_path);
             }
             TrayCommand::ReloadConfig => match AppConfig::load_or_create(&self.config_path) {
-                Ok(new_cfg) => {
-                    let image_changed = new_cfg.image_path != self.config.image_path;
-                    let blur_changed = new_cfg.blur_radius != self.config.blur_radius;
-                    self.config = new_cfg;
+                Ok(new_file_cfg) => {
+                    let prev_image = self.effective_config().image_path.clone();
+                    let prev_blur = self.effective_config().blur_radius;
+                    self.config.reload_file(new_file_cfg);
+                    let cfg = self.effective_config().clone();
+                    let image_changed = cfg.image_path != prev_image;
+                    let blur_changed = cfg.blur_radius != prev_blur;
                     self.tracker.clear_pid_cache();
                     if image_changed || blur_changed {
                         self.load_configured_image();
                     }
-                    if self.config.enabled {
-                        self.tracker
-                            .rerender_all(self.prepared_image.as_ref(), &self.config);
+                    if cfg.enabled {
+                        self.tracker.rerender_all(self.prepared_image.as_ref(), &cfg);
                     } else {
                         self.set_drag_timer(false);
                         self.tracker.hide_all();
@@ -313,13 +318,13 @@ fn run_message_loop(cli: CliOptions) -> Result<(), String> {
         .clone()
         .unwrap_or_else(AppConfig::default_config_path);
 
-    let mut config = AppConfig::load_or_create(&config_path)?;
-    cli.apply_to(&mut config);
+    let file_config = AppConfig::load_or_create(&config_path)?;
+    let config = LayeredConfig::new(file_config, cli);
 
     eprintln!("[zed-backdrop] config: {}", config_path.display());
     eprintln!(
         "[zed-backdrop] target processes: {:?}",
-        config.target_processes
+        config.effective().target_processes
     );
 
     let controller_hwnd = create_controller_window()?;
@@ -345,7 +350,7 @@ fn run_message_loop(cli: CliOptions) -> Result<(), String> {
     state.tracker.install_hooks(win_event_proc)?;
     state
         .tracker
-        .scan_all_windows(state.prepared_image.as_ref(), &state.config);
+        .scan_all_windows(state.prepared_image.as_ref(), state.config.effective());
     state.update_idle_timer();
 
     APP.with(|cell| {
@@ -418,7 +423,7 @@ unsafe extern "system" fn win_event_proc(
                     event,
                     hwnd,
                     app.prepared_image.as_ref(),
-                    &app.config,
+                    app.config.effective(),
                 ) {
                     app.set_drag_timer(drag_active);
                 }
@@ -464,7 +469,7 @@ unsafe extern "system" fn controller_wnd_proc(
                     if let Some(app) = guard.as_mut() {
                         if !app
                             .tracker
-                            .on_drag_tick(app.prepared_image.as_ref(), &app.config)
+                            .on_drag_tick(app.prepared_image.as_ref(), app.config.effective())
                         {
                             app.set_drag_timer(false);
                         }
@@ -479,7 +484,7 @@ unsafe extern "system" fn controller_wnd_proc(
                 if let Ok(mut guard) = cell.try_borrow_mut() {
                     if let Some(app) = guard.as_mut() {
                         app.tracker
-                            .on_idle_tick(app.prepared_image.as_ref(), &app.config);
+                            .on_idle_tick(app.prepared_image.as_ref(), app.config.effective());
                         if !app.tracker.is_dragging() {
                             app.set_drag_timer(false);
                         }
@@ -496,7 +501,7 @@ unsafe extern "system" fn controller_wnd_proc(
                     let snapshot = APP.with(|cell| {
                         cell.try_borrow().ok().and_then(|g| {
                             g.as_ref()
-                                .map(|a| (a.config.clone(), a.tracker.tracked_count()))
+                                .map(|a| (a.effective_config().clone(), a.tracker.tracked_count()))
                         })
                     });
                     if let Some((cfg, count)) = snapshot {
