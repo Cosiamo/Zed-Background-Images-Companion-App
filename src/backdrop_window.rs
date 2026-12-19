@@ -384,6 +384,12 @@ impl BackdropWindow {
         }
     }
 
+    pub fn force_rerender(&mut self, image: Option<&PreparedImage>) {
+        if self.visible {
+            self.paint_now(image);
+        }
+    }
+
     pub fn hide(&mut self) {
         if self.visible {
             unsafe {
