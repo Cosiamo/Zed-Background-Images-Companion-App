@@ -80,7 +80,11 @@ impl RgbColor {
 
     /// Parses `#RGB`, `#RRGGBB`, or `#RRGGBBAA` (leading `#` optional).
     pub fn parse_hex(input: &str) -> Option<Self> {
-        let hex = input.trim().strip_prefix('#').unwrap_or(input.trim());
+        let trimmed = input.trim();
+        let hex = trimmed.strip_prefix('#').unwrap_or(trimmed);
+        if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
         match hex.len() {
             3 => {
                 let r = u8::from_str_radix(&hex[0..1], 16).ok()?;
@@ -246,8 +250,130 @@ impl AppConfig {
         }
         let json = serde_json::to_string_pretty(self)
             .map_err(|e| format!("failed to serialize config: {e}"))?;
-        fs::write(path, json)
-            .map_err(|e| format!("failed to write config {}: {e}", path.display()))
+
+        let tmp_path = temp_config_path(path);
+        if let Err(err) = fs::write(&tmp_path, &json) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(format!(
+                "failed to write temporary config {}: {err}",
+                tmp_path.display()
+            ));
+        }
+
+        if let Err(err) = fs::rename(&tmp_path, path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(format!(
+                "failed to replace config {}: {err}",
+                path.display()
+            ));
+        }
+
+        Ok(())
+    }
+}
+
+fn temp_config_path(path: &Path) -> PathBuf {
+    let mut os = path.as_os_str().to_os_string();
+    os.push(format!(".tmp.{}", std::process::id()));
+    PathBuf::from(os)
+}
+
+/// Canonicalizes an image path to an absolute path (stripping Windows' `\\?\` verbatim prefix
+/// so saved JSON paths stay readable and work regardless of working directory).
+pub fn normalize_image_path(path: &Path) -> PathBuf {
+    if let Ok(canon) = fs::canonicalize(path) {
+        return strip_verbatim_prefix(&canon);
+    }
+    if path.is_relative() {
+        if let Ok(cwd) = std::env::current_dir() {
+            return strip_verbatim_prefix(&cwd.join(path));
+        }
+    }
+    strip_verbatim_prefix(path)
+}
+
+fn strip_verbatim_prefix(path: &Path) -> PathBuf {
+    let raw = path.to_string_lossy();
+    if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+        PathBuf::from(format!(r"\\{unc}"))
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        PathBuf::from(rest)
+    } else {
+        path.to_path_buf()
+    }
+}
+
+/// Separates persisted `config.json` settings from ephemeral CLI overrides so tray edits never
+/// leak CLI flags onto disk and *Reload Config* preserves active CLI overrides.
+#[derive(Debug, Clone)]
+pub struct LayeredConfig {
+    file: AppConfig,
+    overrides: CliOptions,
+    effective: AppConfig,
+}
+
+impl LayeredConfig {
+    pub fn new(mut file: AppConfig, overrides: CliOptions) -> Self {
+        file.sanitize();
+        let effective = Self::compute_effective(&file, &overrides);
+        Self {
+            file,
+            overrides,
+            effective,
+        }
+    }
+
+    fn compute_effective(file: &AppConfig, overrides: &CliOptions) -> AppConfig {
+        let mut eff = file.clone();
+        overrides.apply_to(&mut eff);
+        eff
+    }
+
+    fn recompute(&mut self) {
+        self.file.sanitize();
+        self.effective = Self::compute_effective(&self.file, &self.overrides);
+    }
+
+    pub fn effective(&self) -> &AppConfig {
+        &self.effective
+    }
+
+    pub fn save_file(&self, path: &Path) -> Result<(), String> {
+        self.file.save(path)
+    }
+
+    pub fn reload_file(&mut self, new_file: AppConfig) {
+        self.file = new_file;
+        self.recompute();
+    }
+
+    pub fn set_image_path(&mut self, path: Option<PathBuf>) {
+        self.file.image_path = path.map(|p| normalize_image_path(&p));
+        self.overrides.image_path = None;
+        self.recompute();
+    }
+
+    pub fn set_enabled(&mut self, enabled: bool) {
+        self.file.enabled = enabled;
+        self.recompute();
+    }
+
+    pub fn set_fit_mode(&mut self, mode: FitMode) {
+        self.file.fit_mode = mode;
+        self.overrides.fit_mode = None;
+        self.recompute();
+    }
+
+    pub fn set_image_opacity(&mut self, opacity: f32) {
+        self.file.image_opacity = opacity.clamp(0.0, 1.0);
+        self.overrides.image_opacity = None;
+        self.recompute();
+    }
+
+    pub fn set_blur_radius(&mut self, radius: u32) {
+        self.file.blur_radius = radius.min(40);
+        self.overrides.blur_radius = None;
+        self.recompute();
     }
 }
 
@@ -403,6 +529,13 @@ mod tests {
             })
         );
         assert_eq!(RgbColor::parse_hex("not-a-color"), None);
+        // Non-ASCII 3-byte strings must not panic on UTF-8 char boundaries.
+        assert_eq!(RgbColor::parse_hex("#é1"), None);
+        assert_eq!(RgbColor::parse_hex("ééé"), None);
+        // Reject leading signs accepted by u8::from_str_radix.
+        assert_eq!(RgbColor::parse_hex("#+f+f+f"), None);
+        assert_eq!(RgbColor::parse_hex("#12"), None);
+        assert_eq!(RgbColor::parse_hex("#12345"), None);
     }
 
     #[test]
@@ -471,5 +604,133 @@ mod tests {
         assert_eq!(deserialized.fit_mode, cfg.fit_mode);
         assert_eq!(deserialized.blur_radius, cfg.blur_radius);
         assert_eq!(deserialized.background_color, cfg.background_color);
+    }
+
+    #[test]
+    fn cli_parse_rejects_invalid_and_missing_arguments() {
+        for bad in [
+            vec!["zed-backdrop", "--config"],
+            vec!["zed-backdrop", "--image"],
+            vec!["zed-backdrop", "--fit"],
+            vec!["zed-backdrop", "--fit", "diagonal"],
+            vec!["zed-backdrop", "--opacity"],
+            vec!["zed-backdrop", "--opacity", "abc"],
+            vec!["zed-backdrop", "--opacity", "-0.1"],
+            vec!["zed-backdrop", "--opacity", "1.2"],
+            vec!["zed-backdrop", "--opacity", "NaN"],
+            vec!["zed-backdrop", "--blur"],
+            vec!["zed-backdrop", "--blur", "-3"],
+            vec!["zed-backdrop", "--target"],
+            vec!["zed-backdrop", "--unknown-flag"],
+        ] {
+            assert!(
+                CliOptions::parse(bad.clone()).is_err(),
+                "expected error for args: {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn layered_config_preserves_cli_overrides_without_leaking_to_file() {
+        let file_cfg = AppConfig {
+            fit_mode: FitMode::Cover,
+            image_opacity: 0.4,
+            ..Default::default()
+        };
+        let cli = CliOptions::parse([
+            "zed-backdrop",
+            "--image",
+            "C:\\cli-only.png",
+            "--target",
+            "notepad.exe",
+        ])
+        .expect("valid cli");
+
+        let mut layered = LayeredConfig::new(file_cfg, cli);
+        assert_eq!(
+            layered.effective().image_path,
+            Some(PathBuf::from("C:\\cli-only.png"))
+        );
+        assert!(layered.effective().matches_process("notepad.exe"));
+
+        // Changing Fit Mode updates file config without leaking CLI --image or --target.
+        layered.set_fit_mode(FitMode::Contain);
+        assert_eq!(layered.file.fit_mode, FitMode::Contain);
+        assert_eq!(layered.file.image_path, None);
+        assert!(layered.file.matches_process("zed.exe"));
+        assert_eq!(
+            layered.effective().image_path,
+            Some(PathBuf::from("C:\\cli-only.png"))
+        );
+        assert!(layered.effective().matches_process("notepad.exe"));
+
+        // Reloading from disk preserves active CLI overrides.
+        let reloaded = AppConfig {
+            fit_mode: FitMode::Fill,
+            blur_radius: 10,
+            ..Default::default()
+        };
+        layered.reload_file(reloaded);
+        assert_eq!(layered.effective().fit_mode, FitMode::Fill);
+        assert_eq!(layered.effective().blur_radius, 10);
+        assert_eq!(
+            layered.effective().image_path,
+            Some(PathBuf::from("C:\\cli-only.png"))
+        );
+        assert!(layered.effective().matches_process("notepad.exe"));
+
+        // Explicitly choosing an image in the tray overrides CLI --image while keeping --target.
+        layered.set_image_path(Some(PathBuf::from("C:\\chosen.png")));
+        assert_eq!(
+            layered.effective().image_path,
+            Some(PathBuf::from("C:\\chosen.png"))
+        );
+        assert!(layered.effective().matches_process("notepad.exe"));
+    }
+
+    #[test]
+    fn atomic_save_replaces_existing_file_without_leaving_temp_file() {
+        let dir = std::env::temp_dir().join(format!(
+            "zed_backdrop_atomic_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let cfg_path = dir.join("config.json");
+
+        let first = AppConfig {
+            blur_radius: 4,
+            ..Default::default()
+        };
+        first.save(&cfg_path).expect("first save");
+
+        let second = AppConfig {
+            blur_radius: 20,
+            fit_mode: FitMode::Center,
+            ..Default::default()
+        };
+        second.save(&cfg_path).expect("second atomic save");
+
+        let loaded = AppConfig::load_or_create(&cfg_path).expect("reload");
+        assert_eq!(loaded.blur_radius, 20);
+        assert_eq!(loaded.fit_mode, FitMode::Center);
+        assert!(!temp_config_path(&cfg_path).exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn strips_windows_verbatim_path_prefixes() {
+        assert_eq!(
+            strip_verbatim_prefix(Path::new(r"\\?\C:\Images\bg.png")),
+            PathBuf::from(r"C:\Images\bg.png")
+        );
+        assert_eq!(
+            strip_verbatim_prefix(Path::new(r"\\?\UNC\server\share\bg.png")),
+            PathBuf::from(r"\\server\share\bg.png")
+        );
+        assert_eq!(
+            strip_verbatim_prefix(Path::new(r"C:\Images\bg.png")),
+            PathBuf::from(r"C:\Images\bg.png")
+        );
     }
 }
