@@ -438,6 +438,7 @@ impl WindowTracker {
             backdrop.sync_to_target(
                 target_hwnd,
                 rect,
+                maximized,
                 topmost,
                 verify_actual_rect || maximized,
                 image,

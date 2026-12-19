@@ -4,7 +4,7 @@ use std::ffi::c_void;
 use std::ptr;
 use std::sync::Once;
 use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::{D2DERR_RECREATE_TARGET, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{BOOL, D2DERR_RECREATE_TARGET, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT, D2D_RECT_F, D2D_SIZE_U,
 };
@@ -14,6 +14,10 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_HWND_RENDER_TARGET_PROPERTIES,
     D2D1_PRESENT_OPTIONS_IMMEDIATELY, D2D1_RENDER_TARGET_PROPERTIES,
 };
+use windows::Win32::Graphics::Dwm::{
+    DwmSetWindowAttribute, DWMWA_TRANSITIONS_FORCEDISABLED, DWMWA_WINDOW_CORNER_PREFERENCE,
+    DWMWCP_DONOTROUND, DWMWCP_ROUND,
+};
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, ValidateRect, PAINTSTRUCT};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -22,8 +26,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetWindowRect, RegisterClassExW, SetWindowLongPtrW, SetWindowPos, ShowWindow, GWLP_USERDATA,
     GW_HWNDNEXT, HTTRANSPARENT, HWND_NOTOPMOST, HWND_TOPMOST, MA_NOACTIVATE, SWP_NOACTIVATE,
     SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE,
-    WM_ERASEBKGND, WM_MOUSEACTIVATE, WM_NCHITTEST, WM_PAINT, WNDCLASSEXW, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP,
+    WM_DPICHANGED, WM_ERASEBKGND, WM_MOUSEACTIVATE, WM_NCHITTEST, WM_PAINT, WNDCLASSEXW,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 const BACKDROP_CLASS_NAME: PCWSTR = w!("ZedBackdropOverlayWindow");
@@ -238,6 +242,7 @@ pub struct BackdropWindow {
     paint_state: *mut D2dPaintState,
     visible: bool,
     last_rect: Option<RECT>,
+    last_rounded: Option<bool>,
     last_topmost: bool,
     /// Cached invisible Windows frame borders `(left, top, right, bottom)` for the target window.
     frame_insets: Option<(i32, i32, i32, i32)>,
@@ -270,6 +275,8 @@ impl BackdropWindow {
         }
         .map_err(|e| format!("CreateWindowExW for backdrop failed: {e}"))?;
 
+        disable_dwm_transitions(hwnd);
+
         let paint_state = Box::into_raw(Box::new(D2dPaintState::new(factory, config)));
         unsafe {
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, paint_state as isize);
@@ -280,6 +287,7 @@ impl BackdropWindow {
             paint_state,
             visible: false,
             last_rect: None,
+            last_rounded: None,
             last_topmost: false,
             frame_insets: None,
         })
@@ -301,11 +309,18 @@ impl BackdropWindow {
         &mut self,
         target_hwnd: HWND,
         rect: RECT,
+        maximized: bool,
         topmost: bool,
         verify_actual_rect: bool,
         image: Option<&PreparedImage>,
         config: &AppConfig,
     ) {
+        let want_rounded = !maximized;
+        if self.last_rounded != Some(want_rounded) {
+            apply_corner_preference(self.hwnd, want_rounded);
+            self.last_rounded = Some(want_rounded);
+        }
+
         if topmost != self.last_topmost {
             let band = if topmost {
                 HWND_TOPMOST
@@ -483,6 +498,34 @@ fn to_d2d_rect(r: RectF) -> D2D_RECT_F {
     }
 }
 
+fn disable_dwm_transitions(hwnd: HWND) {
+    let disable = BOOL(1);
+    unsafe {
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_TRANSITIONS_FORCEDISABLED,
+            &disable as *const BOOL as *const c_void,
+            std::mem::size_of::<BOOL>() as u32,
+        );
+    }
+}
+
+fn apply_corner_preference(hwnd: HWND, rounded: bool) {
+    let pref = if rounded {
+        DWMWCP_ROUND
+    } else {
+        DWMWCP_DONOTROUND
+    };
+    unsafe {
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            &pref as *const _ as *const c_void,
+            std::mem::size_of_val(&pref) as u32,
+        );
+    }
+}
+
 fn ensure_class_registered() -> Result<(), String> {
     let mut register_err: Option<String> = None;
 
@@ -525,6 +568,7 @@ unsafe extern "system" fn backdrop_wnd_proc(
         WM_ERASEBKGND => LRESULT(1),
         WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
         WM_NCHITTEST => LRESULT(HTTRANSPARENT as isize),
+        WM_DPICHANGED => LRESULT(0),
         WM_PAINT => {
             let mut ps = PAINTSTRUCT::default();
             let hdc = BeginPaint(hwnd, &mut ps);
