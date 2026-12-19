@@ -115,6 +115,10 @@ fn default_background_color() -> String {
     "#1e1e2e".to_string()
 }
 
+fn default_window_opacity() -> f32 {
+    1.0
+}
+
 fn default_target_processes() -> Vec<String> {
     vec![
         "zed.exe".to_string(),
@@ -138,9 +142,17 @@ pub struct AppConfig {
     #[serde(default = "default_image_opacity")]
     pub image_opacity: f32,
 
+    /// Blur radius in pixels (0 = disabled, max 40).
+    #[serde(default)]
+    pub blur_radius: u32,
+
     /// Base fallback & dimming tint color in hex (e.g. `#1e1e2e`).
     #[serde(default = "default_background_color")]
     pub background_color: String,
+
+    /// Overall backdrop window opacity (0.05 to 1.0). Usually kept at 1.0.
+    #[serde(default = "default_window_opacity")]
+    pub window_opacity: f32,
 
     /// Process executable names to attach backdrops behind (case-insensitive).
     #[serde(default = "default_target_processes")]
@@ -154,7 +166,9 @@ impl Default for AppConfig {
             image_path: None,
             fit_mode: FitMode::default(),
             image_opacity: default_image_opacity(),
+            blur_radius: 0,
             background_color: default_background_color(),
+            window_opacity: default_window_opacity(),
             target_processes: default_target_processes(),
         }
     }
@@ -166,6 +180,13 @@ impl AppConfig {
             self.image_opacity = default_image_opacity();
         }
         self.image_opacity = self.image_opacity.clamp(0.0, 1.0);
+
+        self.blur_radius = self.blur_radius.min(40);
+
+        if !self.window_opacity.is_finite() {
+            self.window_opacity = default_window_opacity();
+        }
+        self.window_opacity = self.window_opacity.clamp(0.05, 1.0);
 
         if RgbColor::parse_hex(&self.background_color).is_none() {
             self.background_color = default_background_color();
@@ -227,5 +248,126 @@ impl AppConfig {
             .map_err(|e| format!("failed to serialize config: {e}"))?;
         fs::write(path, json)
             .map_err(|e| format!("failed to write config {}: {e}", path.display()))
+    }
+}
+
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct CliOptions {
+    pub config_path: Option<PathBuf>,
+    pub image_path: Option<PathBuf>,
+    pub fit_mode: Option<FitMode>,
+    pub image_opacity: Option<f32>,
+    pub blur_radius: Option<u32>,
+    pub target_processes: Vec<String>,
+    pub show_help: bool,
+}
+
+impl CliOptions {
+    pub fn parse<I, S>(args: I) -> Result<Self, String>
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        let mut opts = Self::default();
+        let mut iter = args.into_iter().map(Into::into);
+        // Skip executable name
+        let _ = iter.next();
+
+        while let Some(arg) = iter.next() {
+            match arg.as_str() {
+                "-h" | "--help" => {
+                    opts.show_help = true;
+                    return Ok(opts);
+                }
+                "--config" => {
+                    let val = iter
+                        .next()
+                        .ok_or_else(|| "--config requires a file path".to_string())?;
+                    opts.config_path = Some(PathBuf::from(val));
+                }
+                "--image" => {
+                    let val = iter
+                        .next()
+                        .ok_or_else(|| "--image requires a file path".to_string())?;
+                    opts.image_path = Some(PathBuf::from(val));
+                }
+                "--fit" => {
+                    let val = iter.next().ok_or_else(|| {
+                        "--fit requires a value (cover|contain|fill|center)".to_string()
+                    })?;
+                    opts.fit_mode = Some(FitMode::from_str(&val)?);
+                }
+                "--opacity" => {
+                    let val = iter.next().ok_or_else(|| {
+                        "--opacity requires a float between 0.0 and 1.0".to_string()
+                    })?;
+                    let parsed: f32 = val
+                        .parse()
+                        .map_err(|_| format!("invalid --opacity value '{val}'"))?;
+                    if !parsed.is_finite() || !(0.0..=1.0).contains(&parsed) {
+                        return Err(format!("--opacity must be between 0.0 and 1.0 (got {val})"));
+                    }
+                    opts.image_opacity = Some(parsed);
+                }
+                "--blur" => {
+                    let val = iter.next().ok_or_else(|| {
+                        "--blur requires an integer between 0 and 40".to_string()
+                    })?;
+                    let parsed: u32 = val
+                        .parse()
+                        .map_err(|_| format!("invalid --blur value '{val}'"))?;
+                    opts.blur_radius = Some(parsed.min(40));
+                }
+                "--target" => {
+                    let val = iter.next().ok_or_else(|| {
+                        "--target requires an executable name (e.g. zed.exe)".to_string()
+                    })?;
+                    opts.target_processes.push(val);
+                }
+                other => {
+                    return Err(format!(
+                        "unknown argument '{other}'. Run with --help for usage."
+                    ));
+                }
+            }
+        }
+
+        Ok(opts)
+    }
+
+    pub fn apply_to(&self, config: &mut AppConfig) {
+        if let Some(path) = &self.image_path {
+            config.image_path = Some(path.clone());
+        }
+        if let Some(fit) = self.fit_mode {
+            config.fit_mode = fit;
+        }
+        if let Some(opacity) = self.image_opacity {
+            config.image_opacity = opacity;
+        }
+        if let Some(blur) = self.blur_radius {
+            config.blur_radius = blur;
+        }
+        if !self.target_processes.is_empty() {
+            config.target_processes = self.target_processes.clone();
+        }
+        config.sanitize();
+    }
+
+    pub fn help_text() -> &'static str {
+        "\
+zed-backdrop - Custom background image companion for Zed on Windows
+
+USAGE:
+    zed-backdrop [OPTIONS]
+
+OPTIONS:
+    --image <PATH>       Override background image path (PNG, JPEG, WebP, BMP, GIF)
+    --fit <MODE>         Fit mode: cover | contain | fill | center
+    --opacity <0.0-1.0>  Image visibility blended over background color
+    --blur <0-40>        Blur radius in pixels
+    --target <EXE>       Override target process executable (repeatable, e.g. zed.exe)
+    --config <PATH>      Path to JSON config file (default: %APPDATA%\\zed-backdrop\\config.json)
+    -h, --help           Print this help message"
     }
 }

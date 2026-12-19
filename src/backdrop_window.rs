@@ -4,7 +4,9 @@ use std::ffi::c_void;
 use std::ptr;
 use std::sync::Once;
 use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::{BOOL, D2DERR_RECREATE_TARGET, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{
+    BOOL, COLORREF, D2DERR_RECREATE_TARGET, HWND, LPARAM, LRESULT, RECT, WPARAM,
+};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT, D2D_RECT_F, D2D_SIZE_U,
 };
@@ -23,11 +25,12 @@ use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, ValidateRect, PAINTSTR
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, GetWindow, GetWindowLongPtrW,
-    GetWindowRect, RegisterClassExW, SetWindowLongPtrW, SetWindowPos, ShowWindow, GWLP_USERDATA,
-    GW_HWNDNEXT, HTTRANSPARENT, HWND_NOTOPMOST, HWND_TOPMOST, MA_NOACTIVATE, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE,
-    WM_DPICHANGED, WM_ERASEBKGND, WM_MOUSEACTIVATE, WM_NCHITTEST, WM_PAINT, WNDCLASSEXW,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP,
+    GetWindowLongW, GetWindowRect, RegisterClassExW, SetLayeredWindowAttributes, SetWindowLongPtrW,
+    SetWindowLongW, SetWindowPos, ShowWindow, GWLP_USERDATA, GWL_EXSTYLE, GW_HWNDNEXT,
+    HTTRANSPARENT, HWND_NOTOPMOST, HWND_TOPMOST, LWA_ALPHA, MA_NOACTIVATE, SWP_FRAMECHANGED,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
+    SW_HIDE, WM_DPICHANGED, WM_ERASEBKGND, WM_MOUSEACTIVATE, WM_NCHITTEST, WM_PAINT, WNDCLASSEXW,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 const BACKDROP_CLASS_NAME: PCWSTR = w!("ZedBackdropOverlayWindow");
@@ -244,6 +247,8 @@ pub struct BackdropWindow {
     last_rect: Option<RECT>,
     last_rounded: Option<bool>,
     last_topmost: bool,
+    layered_enabled: bool,
+    last_window_alpha: u8,
     /// Cached invisible Windows frame borders `(left, top, right, bottom)` for the target window.
     frame_insets: Option<(i32, i32, i32, i32)>,
 }
@@ -255,7 +260,12 @@ impl BackdropWindow {
         let hinstance = unsafe { GetModuleHandleW(None) }
             .map_err(|e| format!("GetModuleHandleW failed: {e}"))?;
 
-        let ex_style = WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT;
+        let alpha = opacity_to_u8(config.window_opacity);
+        let want_layered = alpha < 255;
+        let mut ex_style = WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT;
+        if want_layered {
+            ex_style |= WS_EX_LAYERED;
+        }
 
         let hwnd = unsafe {
             CreateWindowExW(
@@ -282,6 +292,12 @@ impl BackdropWindow {
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, paint_state as isize);
         }
 
+        if want_layered {
+            unsafe {
+                let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), alpha, LWA_ALPHA);
+            }
+        }
+
         Ok(Self {
             hwnd,
             paint_state,
@@ -289,6 +305,8 @@ impl BackdropWindow {
             last_rect: None,
             last_rounded: None,
             last_topmost: false,
+            layered_enabled: want_layered,
+            last_window_alpha: alpha,
             frame_insets: None,
         })
     }
@@ -305,6 +323,41 @@ impl BackdropWindow {
         self.frame_insets = Some(insets);
     }
 
+    pub fn set_window_opacity(&mut self, opacity: f32) {
+        let alpha = opacity_to_u8(opacity);
+        let want_layered = alpha < 255;
+
+        if want_layered != self.layered_enabled {
+            unsafe {
+                let cur_ex = GetWindowLongW(self.hwnd, GWL_EXSTYLE) as u32;
+                let new_ex = if want_layered {
+                    cur_ex | WS_EX_LAYERED.0
+                } else {
+                    cur_ex & !WS_EX_LAYERED.0
+                };
+                SetWindowLongW(self.hwnd, GWL_EXSTYLE, new_ex as i32);
+                let _ = SetWindowPos(
+                    self.hwnd,
+                    None,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                );
+            }
+            self.layered_enabled = want_layered;
+            self.last_window_alpha = if want_layered { 0 } else { 255 };
+        }
+
+        if want_layered && alpha != self.last_window_alpha {
+            unsafe {
+                let _ = SetLayeredWindowAttributes(self.hwnd, COLORREF(0), alpha, LWA_ALPHA);
+            }
+            self.last_window_alpha = alpha;
+        }
+    }
+
     pub fn sync_to_target(
         &mut self,
         target_hwnd: HWND,
@@ -315,6 +368,8 @@ impl BackdropWindow {
         image: Option<&PreparedImage>,
         config: &AppConfig,
     ) {
+        self.set_window_opacity(config.window_opacity);
+
         let want_rounded = !maximized;
         if self.last_rounded != Some(want_rounded) {
             apply_corner_preference(self.hwnd, want_rounded);
@@ -410,6 +465,7 @@ impl BackdropWindow {
     }
 
     pub fn force_rerender(&mut self, image: Option<&PreparedImage>, config: &AppConfig) {
+        self.set_window_opacity(config.window_opacity);
         self.update_paint_params(image, config);
         if self.visible {
             self.paint_now(image, config);
@@ -496,6 +552,10 @@ fn to_d2d_rect(r: RectF) -> D2D_RECT_F {
         right: r.right,
         bottom: r.bottom,
     }
+}
+
+fn opacity_to_u8(opacity: f32) -> u8 {
+    (opacity.clamp(0.05, 1.0) * 255.0).round() as u8
 }
 
 fn disable_dwm_transitions(hwnd: HWND) {

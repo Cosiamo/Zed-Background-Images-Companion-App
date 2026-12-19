@@ -7,7 +7,7 @@ mod renderer;
 mod tracker;
 mod tray;
 
-use crate::config::AppConfig;
+use crate::config::{AppConfig, CliOptions};
 use crate::renderer::PreparedImage;
 use crate::tracker::WindowTracker;
 use crate::tray::{TrayCommand, TrayIcon, WM_TRAY_ICON};
@@ -53,21 +53,28 @@ impl AppState {
     fn load_configured_image(&mut self) {
         self.image_generation = self.image_generation.wrapping_add(1).max(1);
         self.prepared_image = match &self.config.image_path {
-            Some(path) => match PreparedImage::load_and_prepare(path, self.image_generation) {
-                Ok(img) => {
-                    eprintln!(
-                        "[zed-backdrop] prepared image: {} ({}x{})",
-                        path.display(),
-                        img.width,
-                        img.height
-                    );
-                    Some(img)
+            Some(path) => {
+                match PreparedImage::load_and_prepare(
+                    path,
+                    self.config.blur_radius,
+                    self.image_generation,
+                ) {
+                    Ok(img) => {
+                        eprintln!(
+                            "[zed-backdrop] prepared image: {} ({}x{}, blur={}px)",
+                            path.display(),
+                            img.width,
+                            img.height,
+                            self.config.blur_radius
+                        );
+                        Some(img)
+                    }
+                    Err(err) => {
+                        eprintln!("[zed-backdrop] {err}");
+                        None
+                    }
                 }
-                Err(err) => {
-                    eprintln!("[zed-backdrop] {err}");
-                    None
-                }
-            },
+            }
             None => None,
         };
     }
@@ -158,6 +165,43 @@ impl AppState {
                 self.tracker
                     .rerender_all(self.prepared_image.as_ref(), &self.config);
             }
+            TrayCommand::SetBlur(radius) => {
+                self.config.blur_radius = radius.min(40);
+                self.load_configured_image();
+                self.save_config();
+                self.tracker
+                    .rerender_all(self.prepared_image.as_ref(), &self.config);
+            }
+            TrayCommand::OpenConfig => {
+                if !self.config_path.exists() {
+                    self.save_config();
+                }
+                tray::open_file_in_shell(&self.config_path);
+            }
+            TrayCommand::ReloadConfig => match AppConfig::load_or_create(&self.config_path) {
+                Ok(new_cfg) => {
+                    let image_changed = new_cfg.image_path != self.config.image_path;
+                    let blur_changed = new_cfg.blur_radius != self.config.blur_radius;
+                    self.config = new_cfg;
+                    self.tracker.clear_pid_cache();
+                    if image_changed || blur_changed {
+                        self.load_configured_image();
+                    }
+                    if self.config.enabled {
+                        self.tracker
+                            .rerender_all(self.prepared_image.as_ref(), &self.config);
+                    } else {
+                        self.set_drag_timer(false);
+                        self.tracker.hide_all();
+                    }
+                    self.refresh_tray_tooltip();
+                    eprintln!(
+                        "[zed-backdrop] reloaded config from {}",
+                        self.config_path.display()
+                    );
+                }
+                Err(err) => eprintln!("[zed-backdrop] {err}"),
+            },
             TrayCommand::Exit => unsafe {
                 let _ = DestroyWindow(self.controller_hwnd);
             },
@@ -173,6 +217,12 @@ fn main() {
 }
 
 fn run() -> Result<(), String> {
+    let cli = CliOptions::parse(std::env::args())?;
+    if cli.show_help {
+        println!("{}", CliOptions::help_text());
+        return Ok(());
+    }
+
     // Per-Monitor V2 DPI awareness ensures GetWindowRect, MonitorInfo, and SetWindowPos all use physical pixels.
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
@@ -185,7 +235,7 @@ fn run() -> Result<(), String> {
         }
     }
 
-    let result = run_message_loop();
+    let result = run_message_loop(cli);
 
     unsafe {
         CoUninitialize();
@@ -194,9 +244,14 @@ fn run() -> Result<(), String> {
     result
 }
 
-fn run_message_loop() -> Result<(), String> {
-    let config_path = AppConfig::default_config_path();
-    let config = AppConfig::load_or_create(&config_path)?;
+fn run_message_loop(cli: CliOptions) -> Result<(), String> {
+    let config_path = cli
+        .config_path
+        .clone()
+        .unwrap_or_else(AppConfig::default_config_path);
+
+    let mut config = AppConfig::load_or_create(&config_path)?;
+    cli.apply_to(&mut config);
 
     eprintln!("[zed-backdrop] config: {}", config_path.display());
     eprintln!(

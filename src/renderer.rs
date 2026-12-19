@@ -4,6 +4,8 @@ use std::path::Path;
 
 /// Cap loaded texture size on the longest edge so 24MP+ photos don't waste VRAM or startup time.
 const MAX_TEXTURE_EDGE: u32 = 3440;
+/// Cap working resolution when pre-blurring (blurred images have no detail above 1600px).
+const MAX_BLUR_EDGE: u32 = 1600;
 
 /// Premultiplied 32-bit BGRA texture uploaded once to Direct2D (`DXGI_FORMAT_B8G8R8A8_UNORM`).
 #[derive(Debug, Clone)]
@@ -15,7 +17,7 @@ pub struct PreparedImage {
 }
 
 impl PreparedImage {
-    pub fn load_and_prepare(path: &Path, generation: u64) -> Result<Self, String> {
+    pub fn load_and_prepare(path: &Path, blur_radius: u32, generation: u64) -> Result<Self, String> {
         let reader = ImageReader::open(path)
             .map_err(|e| format!("could not open image {}: {e}", path.display()))?
             .with_guessed_format()
@@ -30,12 +32,26 @@ impl PreparedImage {
             return Err(format!("image {} has zero dimensions", path.display()));
         }
 
+        let max_edge = if blur_radius > 0 {
+            MAX_BLUR_EDGE
+        } else {
+            MAX_TEXTURE_EDGE
+        };
+
         let longest = source.width().max(source.height());
-        if longest > MAX_TEXTURE_EDGE {
-            let scale = MAX_TEXTURE_EDGE as f64 / longest as f64;
+        let mut effective_blur = blur_radius;
+        if longest > max_edge {
+            let scale = max_edge as f64 / longest as f64;
             let new_w = ((source.width() as f64 * scale).round() as u32).max(1);
             let new_h = ((source.height() as f64 * scale).round() as u32).max(1);
             source = fast_bilinear_resize(&source, new_w, new_h);
+            if blur_radius > 0 {
+                effective_blur = ((blur_radius as f64 * scale).round() as u32).max(1);
+            }
+        }
+
+        if effective_blur > 0 {
+            box_blur_3pass(&mut source, effective_blur);
         }
 
         let width = source.width();
@@ -237,4 +253,88 @@ fn rgba_to_premultiplied_bgra(img: &RgbaImage) -> Vec<u8> {
         }
     }
     out
+}
+
+fn box_blur_3pass(image: &mut RgbaImage, radius: u32) {
+    let w = image.width() as usize;
+    let h = image.height() as usize;
+    let r = radius as usize;
+    if w <= 1 || h <= 1 || r == 0 {
+        return;
+    }
+
+    let mut scratch = vec![0u8; w * h * 4];
+    let buf = image.as_mut();
+
+    for _ in 0..3 {
+        box_blur_horizontal(buf, &mut scratch, w, h, r);
+        box_blur_vertical(&scratch, buf, w, h, r);
+    }
+}
+
+fn box_blur_horizontal(src: &[u8], dst: &mut [u8], w: usize, h: usize, r: usize) {
+    let diameter = (2 * r + 1) as u32;
+    let last_x = w - 1;
+
+    for y in 0..h {
+        let row = y * w * 4;
+        let mut acc = [0u32; 4];
+
+        for dx in -(r as isize)..=(r as isize) {
+            let sx = dx.clamp(0, last_x as isize) as usize;
+            let idx = row + sx * 4;
+            for c in 0..4 {
+                acc[c] += src[idx + c] as u32;
+            }
+        }
+
+        for x in 0..w {
+            let out_idx = row + x * 4;
+            for c in 0..4 {
+                dst[out_idx + c] = ((acc[c] + diameter / 2) / diameter) as u8;
+            }
+
+            let remove_x = (x as isize - r as isize).clamp(0, last_x as isize) as usize;
+            let add_x = (x as isize + r as isize + 1).clamp(0, last_x as isize) as usize;
+            let rem_idx = row + remove_x * 4;
+            let add_idx = row + add_x * 4;
+            for c in 0..4 {
+                acc[c] = acc[c] + src[add_idx + c] as u32 - src[rem_idx + c] as u32;
+            }
+        }
+    }
+}
+
+fn box_blur_vertical(src: &[u8], dst: &mut [u8], w: usize, h: usize, r: usize) {
+    let diameter = (2 * r + 1) as u32;
+    let last_y = h - 1;
+    let stride = w * 4;
+
+    for x in 0..w {
+        let col = x * 4;
+        let mut acc = [0u32; 4];
+
+        for dy in -(r as isize)..=(r as isize) {
+            let sy = dy.clamp(0, last_y as isize) as usize;
+            let idx = sy * stride + col;
+            for c in 0..4 {
+                acc[c] += src[idx + c] as u32;
+            }
+        }
+
+        for y in 0..h {
+            let out_idx = y * stride + col;
+            for c in 0..4 {
+                dst[out_idx + c] = ((acc[c] + diameter / 2) / diameter) as u8;
+            }
+
+            let remove_y = (y as isize - r as isize).clamp(0, last_y as isize) as usize;
+            let add_y = (y as isize + r as isize + 1).clamp(0, last_y as isize) as usize;
+            let rem_idx = remove_y * stride + col;
+            let add_idx = add_y * stride + col;
+            for c in 0..4 {
+                acc[c] = acc[c] + src[add_idx + c] as u32 - src[rem_idx + c] as u32;
+            }
+        }
+    }
 }
