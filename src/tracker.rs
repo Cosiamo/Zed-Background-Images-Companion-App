@@ -104,6 +104,10 @@ impl WindowTracker {
         Ok(())
     }
 
+    pub fn tracked_count(&self) -> usize {
+        self.backdrops.len()
+    }
+
     pub fn is_dragging(&self) -> bool {
         self.active_drag_hwnd.is_some()
     }
@@ -233,6 +237,17 @@ impl WindowTracker {
             let hwnd = key_to_hwnd(key);
             self.sync_target_window(hwnd, refresh_insets, verify_actual_rect, image, config);
         }
+    }
+
+    pub fn rerender_all(&mut self, image: Option<&PreparedImage>, config: &AppConfig) {
+        if !config.enabled {
+            self.hide_all();
+            return;
+        }
+        for backdrop in self.backdrops.values_mut() {
+            backdrop.force_rerender(image, config);
+        }
+        self.scan_all_windows(image, config);
     }
 
     pub fn hide_all(&mut self) {
@@ -372,7 +387,7 @@ impl WindowTracker {
         let maximized = unsafe { IsZoomed(target_hwnd).as_bool() };
 
         if !self.backdrops.contains_key(&key) {
-            match BackdropWindow::create(self.d2d_factory.clone()) {
+            match BackdropWindow::create(self.d2d_factory.clone(), config) {
                 Ok(win) => {
                     self.backdrops.insert(key, win);
                     let mut pid = 0u32;
@@ -423,9 +438,11 @@ impl WindowTracker {
             backdrop.sync_to_target(
                 target_hwnd,
                 rect,
+                maximized,
                 topmost,
                 verify_actual_rect || maximized,
                 image,
+                config,
             );
         }
     }
