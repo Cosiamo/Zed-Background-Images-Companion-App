@@ -1,6 +1,6 @@
 use std::ffi::c_void;
 use std::path::PathBuf;
-use windows::core::{w, HRESULT};
+use windows::core::{w, HRESULT, PCWSTR};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_ALL};
 use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
@@ -74,4 +74,12 @@ unsafe fn pwstr_to_string(ptr: *const u16) -> String {
     }
     let slice = std::slice::from_raw_parts(ptr, len);
     String::from_utf16_lossy(slice)
+}
+
+pub fn to_wide_null(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+pub fn as_pcwstr(wide: &[u16]) -> PCWSTR {
+    PCWSTR(wide.as_ptr())
 }

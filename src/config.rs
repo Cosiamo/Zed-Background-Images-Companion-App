@@ -10,6 +10,24 @@ pub enum FitMode {
     Center,
 }
 
+impl FitMode {
+    pub const ALL: [FitMode; 4] = [
+        FitMode::Cover,
+        FitMode::Contain,
+        FitMode::Fill,
+        FitMode::Center,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            FitMode::Cover => "Cover (Fill & Crop)",
+            FitMode::Contain => "Contain (Fit Inside)",
+            FitMode::Fill => "Fill (Stretch)",
+            FitMode::Center => "Center (Original Size)",
+        }
+    }
+}
+
 impl Default for FitMode {
     fn default() -> Self {
         FitMode::Cover
