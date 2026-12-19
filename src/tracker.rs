@@ -112,6 +112,10 @@ impl WindowTracker {
         self.active_drag_hwnd.is_some()
     }
 
+    pub fn clear_pid_cache(&mut self) {
+        self.pid_cache.clear();
+    }
+
     pub fn is_own_backdrop(&self, hwnd: HWND) -> bool {
         self.backdrops.values().any(|b| b.hwnd() == hwnd)
     }

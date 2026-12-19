@@ -172,6 +172,36 @@ impl AppState {
                 self.tracker
                     .rerender_all(self.prepared_image.as_ref(), &self.config);
             }
+            TrayCommand::OpenConfig => {
+                if !self.config_path.exists() {
+                    self.save_config();
+                }
+                tray::open_file_in_shell(&self.config_path);
+            }
+            TrayCommand::ReloadConfig => match AppConfig::load_or_create(&self.config_path) {
+                Ok(new_cfg) => {
+                    let image_changed = new_cfg.image_path != self.config.image_path;
+                    let blur_changed = new_cfg.blur_radius != self.config.blur_radius;
+                    self.config = new_cfg;
+                    self.tracker.clear_pid_cache();
+                    if image_changed || blur_changed {
+                        self.load_configured_image();
+                    }
+                    if self.config.enabled {
+                        self.tracker
+                            .rerender_all(self.prepared_image.as_ref(), &self.config);
+                    } else {
+                        self.set_drag_timer(false);
+                        self.tracker.hide_all();
+                    }
+                    self.refresh_tray_tooltip();
+                    eprintln!(
+                        "[zed-backdrop] reloaded config from {}",
+                        self.config_path.display()
+                    );
+                }
+                Err(err) => eprintln!("[zed-backdrop] {err}"),
+            },
             TrayCommand::Exit => unsafe {
                 let _ = DestroyWindow(self.controller_hwnd);
             },

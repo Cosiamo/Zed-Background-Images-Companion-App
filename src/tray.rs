@@ -1,22 +1,23 @@
 use crate::config::{AppConfig, FitMode};
 use crate::file_dialog::{as_pcwstr, to_wide_null};
 use std::ffi::c_void;
+use std::path::Path;
 use std::ptr;
-use windows::core::PCWSTR;
+use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     CreateBitmap, CreateDIBSection, DeleteObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
     DIB_RGB_COLORS, HBITMAP, HGDIOBJ,
 };
 use windows::Win32::UI::Shell::{
-    Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY,
-    NOTIFYICONDATAW,
+    ShellExecuteW, Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE,
+    NIM_MODIFY, NOTIFYICONDATAW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconIndirect, CreatePopupMenu, DestroyIcon, DestroyMenu, GetCursorPos,
     LoadIconW, PostMessageW, SetForegroundWindow, TrackPopupMenuEx, HICON, HMENU, ICONINFO,
     IDI_APPLICATION, MF_CHECKED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED,
-    TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON, WM_APP, WM_NULL,
+    SW_SHOWNORMAL, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON, WM_APP, WM_NULL,
 };
 
 pub const WM_TRAY_ICON: u32 = WM_APP + 1;
@@ -30,6 +31,8 @@ pub enum TrayCommand {
     SetFit(FitMode),
     SetOpacityPct(u32),
     SetBlur(u32),
+    OpenConfig,
+    ReloadConfig,
     Exit,
 }
 
@@ -45,6 +48,8 @@ impl TrayCommand {
             TrayCommand::SetFit(FitMode::Center) => 1104,
             TrayCommand::SetOpacityPct(pct) => 1200 + pct as usize,
             TrayCommand::SetBlur(radius) => 1400 + radius as usize,
+            TrayCommand::OpenConfig => 1501,
+            TrayCommand::ReloadConfig => 1502,
             TrayCommand::Exit => 1999,
         }
     }
@@ -60,6 +65,8 @@ impl TrayCommand {
             1104 => Some(TrayCommand::SetFit(FitMode::Center)),
             1200..=1300 => Some(TrayCommand::SetOpacityPct((id - 1200) as u32)),
             1400..=1440 => Some(TrayCommand::SetBlur((id - 1400) as u32)),
+            1501 => Some(TrayCommand::OpenConfig),
+            1502 => Some(TrayCommand::ReloadConfig),
             1999 => Some(TrayCommand::Exit),
             _ => None,
         }
@@ -257,6 +264,21 @@ pub fn show_context_menu(hwnd: HWND, config: &AppConfig, tracked_count: usize) {
         }
 
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+
+        append_string(
+            menu,
+            MF_STRING,
+            TrayCommand::OpenConfig.to_id(),
+            "Open Config File",
+        );
+        append_string(
+            menu,
+            MF_STRING,
+            TrayCommand::ReloadConfig.to_id(),
+            "Reload Config",
+        );
+
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
         append_string(menu, MF_STRING, TrayCommand::Exit.to_id(), "Exit");
 
         let mut pt = POINT::default();
@@ -274,6 +296,21 @@ pub fn show_context_menu(hwnd: HWND, config: &AppConfig, tracked_count: usize) {
         );
         let _ = PostMessageW(hwnd, WM_NULL, WPARAM(0), LPARAM(0));
         let _ = DestroyMenu(menu);
+    }
+}
+
+pub fn open_file_in_shell(path: &Path) {
+    let path_str = path.to_string_lossy();
+    let wide_path = to_wide_null(&path_str);
+    unsafe {
+        let _ = ShellExecuteW(
+            None,
+            w!("open"),
+            as_pcwstr(&wide_path),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        );
     }
 }
 
