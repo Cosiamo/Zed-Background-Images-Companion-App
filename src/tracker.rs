@@ -4,8 +4,11 @@ use crate::renderer::PreparedImage;
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::path::Path;
+use std::time::{Duration, Instant};
 use windows::core::PWSTR;
-use windows::Win32::Foundation::{CloseHandle, BOOL, HWND, LPARAM, RECT};
+use windows::Win32::Foundation::{
+    CloseHandle, BOOL, ERROR_INSUFFICIENT_BUFFER, FILETIME, HANDLE, HWND, LPARAM, RECT,
+};
 use windows::Win32::Graphics::Direct2D::ID2D1Factory;
 use windows::Win32::Graphics::Dwm::{
     DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
@@ -14,22 +17,34 @@ use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
 };
 use windows::Win32::System::Threading::{
-    OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+    GetProcessTimes, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
+    PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetClassNameW, GetWindow, GetWindowLongW, GetWindowRect,
+    EnumWindows, GetClassNameW, GetGUIThreadInfo, GetWindow, GetWindowLongW, GetWindowRect,
     GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, IsZoomed,
     EVENT_OBJECT_CREATE, EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE, EVENT_OBJECT_LOCATIONCHANGE,
     EVENT_OBJECT_REORDER, EVENT_OBJECT_SHOW, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND,
-    EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MOVESIZESTART, GWL_EXSTYLE,
-    GWL_STYLE, GW_OWNER, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WS_CHILD,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MOVESIZESTART,
+    GUITHREADINFO, GUI_INMOVESIZE, GWL_EXSTYLE, GWL_STYLE, GW_OWNER, WINEVENT_OUTOFCONTEXT,
+    WINEVENT_SKIPOWNPROCESS, WS_CHILD, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
 };
 
 const MIN_WINDOW_SIZE: i32 = 120;
 /// Maximum believable invisible Windows resize border thickness (even at 250% DPI).
 const MAX_FRAME_INSET: i32 = 24;
+const INSET_REFRESH_INTERVAL: Duration = Duration::from_secs(1);
+const FULL_SCAN_INTERVAL: Duration = Duration::from_millis(1500);
+const MAX_PROCESS_PATH_CHARS: usize = 32_768;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PidCacheEntry {
+    /// Process creation time from `GetProcessTimes` (100-ns intervals since 1601).
+    /// `None` for processes that could not be opened/queried (e.g. elevated/protected).
+    creation_time: Option<u64>,
+    matches: bool,
+}
 
 pub type WinEventCallback = unsafe extern "system" fn(
     h_win_event_hook: HWINEVENTHOOK,
@@ -45,29 +60,35 @@ pub struct WindowTracker {
     d2d_factory: ID2D1Factory,
     /// Keyed by target HWND raw pointer value (`hwnd.0 as isize`).
     backdrops: HashMap<isize, BackdropWindow>,
-    /// Cache mapping PID -> whether process matches `config.target_processes`.
-    pid_cache: HashMap<u32, bool>,
+    /// Tracks the PID associated with each tracked target HWND for cache invalidation.
+    tracked_pids: HashMap<isize, u32>,
+    /// PID-reuse-safe cache validated against process creation time (`GetProcessTimes`).
+    pid_cache: HashMap<u32, PidCacheEntry>,
     /// Global lifecycle/focus/reorder hooks (excludes global LOCATIONCHANGE noise).
     global_hooks: Vec<HWINEVENTHOOK>,
     /// Per-PID LOCATIONCHANGE hooks installed only for active Zed processes.
     pid_location_hooks: HashMap<u32, HWINEVENTHOOK>,
     callback: Option<WinEventCallback>,
     active_drag_hwnd: Option<isize>,
-    tick_counter: u32,
+    last_inset_refresh: Instant,
+    last_full_scan: Instant,
 }
 
 impl WindowTracker {
     pub fn new() -> Result<Self, String> {
         let d2d_factory = create_d2d_factory()?;
+        let now = Instant::now();
         Ok(Self {
             d2d_factory,
             backdrops: HashMap::new(),
+            tracked_pids: HashMap::new(),
             pid_cache: HashMap::new(),
             global_hooks: Vec::new(),
             pid_location_hooks: HashMap::new(),
             callback: None,
             active_drag_hwnd: None,
-            tick_counter: 0,
+            last_inset_refresh: now,
+            last_full_scan: now,
         })
     }
 
@@ -135,9 +156,7 @@ impl WindowTracker {
         let key = hwnd_key(hwnd);
 
         if event == EVENT_OBJECT_DESTROY {
-            self.backdrops.remove(&key);
-            if self.active_drag_hwnd == Some(key) {
-                self.active_drag_hwnd = None;
+            if self.remove_backdrop(key) {
                 return Some(false);
             }
             return None;
@@ -203,11 +222,28 @@ impl WindowTracker {
     }
 
     /// High-frequency (~120Hz) sync invoked only while a tracked Zed window is actively dragged/resized.
-    pub fn on_drag_tick(&mut self, image: Option<&PreparedImage>, config: &AppConfig) {
-        if let Some(key) = self.active_drag_hwnd {
-            let hwnd = key_to_hwnd(key);
-            self.sync_target_window(hwnd, false, false, image, config);
+    /// Returns `true` if drag mode is still active, or `false` if drag has ended and the timer should stop.
+    pub fn on_drag_tick(&mut self, image: Option<&PreparedImage>, config: &AppConfig) -> bool {
+        let Some(key) = self.active_drag_hwnd else {
+            return false;
+        };
+
+        let hwnd = key_to_hwnd(key);
+        if !self.backdrops.contains_key(&key) || !unsafe { IsWindow(hwnd).as_bool() } {
+            self.remove_backdrop(key);
+            return false;
         }
+
+        // Guard against missed EVENT_SYSTEM_MOVESIZEEND notifications by checking the target
+        // thread's GUI move/size modal loop flag.
+        if matches!(is_window_in_movesize(hwnd), Some(false)) {
+            self.active_drag_hwnd = None;
+            self.sync_target_window(hwnd, true, true, image, config);
+            return false;
+        }
+
+        self.sync_target_window(hwnd, false, false, image, config);
+        self.active_drag_hwnd.is_some()
     }
 
     pub fn scan_all_windows(&mut self, image: Option<&PreparedImage>, config: &AppConfig) {
@@ -261,19 +297,38 @@ impl WindowTracker {
         }
     }
 
-    /// Periodic maintenance tick (~250ms when idle).
+    /// Periodic maintenance tick (~250ms when tracking windows, ~1500ms when idle/empty).
     pub fn on_idle_tick(&mut self, image: Option<&PreparedImage>, config: &AppConfig) {
-        self.tick_counter = self.tick_counter.wrapping_add(1);
+        let now = Instant::now();
 
-        // Verify tracked windows, virtual-desktop cloaking, and exact rect alignment every 250ms.
+        // Guard against stuck drag state if a MOVESIZEEND or DESTROY event was lost.
+        if let Some(key) = self.active_drag_hwnd {
+            let hwnd = key_to_hwnd(key);
+            if !self.backdrops.contains_key(&key)
+                || !unsafe { IsWindow(hwnd).as_bool() }
+                || matches!(is_window_in_movesize(hwnd), Some(false))
+            {
+                self.active_drag_hwnd = None;
+            }
+        }
+
+        // Verify tracked windows, virtual-desktop cloaking, and exact rect alignment.
         self.prune_dead_windows(config);
         if config.enabled && !self.is_dragging() {
-            let refresh_insets = self.tick_counter % 4 == 0;
+            let refresh_insets = now.duration_since(self.last_inset_refresh) >= INSET_REFRESH_INTERVAL;
+            if refresh_insets {
+                self.last_inset_refresh = now;
+            }
             self.sync_all_tracked(refresh_insets, true, image, config);
         }
 
-        // Every ~1.5s, scan for newly opened Zed windows and trim stale PID hooks/cache.
-        if self.tick_counter % 6 == 0 {
+        // Every ~1.5s, expire negative/unqueryable PID entries, scan for newly opened Zed windows,
+        // and prune unused per-PID hooks.
+        if now.duration_since(self.last_full_scan) >= FULL_SCAN_INTERVAL {
+            self.last_full_scan = now;
+            // Drop negative/unqueryable entries each scan so elevated/transient failures never stick,
+            // and cap total cache size.
+            self.pid_cache.retain(|_, entry| entry.creation_time.is_some() && entry.matches);
             if self.pid_cache.len() > 256 {
                 self.pid_cache.clear();
             }
@@ -281,6 +336,23 @@ impl WindowTracker {
                 self.scan_all_windows(image, config);
             }
             self.prune_unused_pid_hooks();
+        }
+    }
+
+    /// Removes a tracked backdrop and invalidates drag/PID cache state if no other tracked window uses that PID.
+    /// Returns `true` if `active_drag_hwnd` was cleared.
+    fn remove_backdrop(&mut self, key: isize) -> bool {
+        self.backdrops.remove(&key);
+        if let Some(pid) = self.tracked_pids.remove(&key) {
+            if !self.tracked_pids.values().any(|&p| p == pid) {
+                self.pid_cache.remove(&pid);
+            }
+        }
+        if self.active_drag_hwnd == Some(key) {
+            self.active_drag_hwnd = None;
+            true
+        } else {
+            false
         }
     }
 
@@ -348,10 +420,7 @@ impl WindowTracker {
             .collect();
 
         for key in dead_keys {
-            self.backdrops.remove(&key);
-            if self.active_drag_hwnd == Some(key) {
-                self.active_drag_hwnd = None;
-            }
+            self.remove_backdrop(key);
         }
     }
 
@@ -366,11 +435,14 @@ impl WindowTracker {
         let key = hwnd_key(target_hwnd);
 
         if !unsafe { IsWindow(target_hwnd).as_bool() } {
-            self.backdrops.remove(&key);
+            self.remove_backdrop(key);
             return;
         }
 
         if !config.enabled {
+            if self.active_drag_hwnd == Some(key) {
+                self.active_drag_hwnd = None;
+            }
             if let Some(backdrop) = self.backdrops.get_mut(&key) {
                 backdrop.hide();
             }
@@ -382,6 +454,9 @@ impl WindowTracker {
         } && !is_window_cloaked(target_hwnd);
 
         if !visible {
+            if self.active_drag_hwnd == Some(key) {
+                self.active_drag_hwnd = None;
+            }
             if let Some(backdrop) = self.backdrops.get_mut(&key) {
                 backdrop.hide();
             }
@@ -397,6 +472,9 @@ impl WindowTracker {
                     let mut pid = 0u32;
                     unsafe {
                         GetWindowThreadProcessId(target_hwnd, Some(&mut pid));
+                    }
+                    if pid != 0 {
+                        self.tracked_pids.insert(key, pid);
                     }
                     self.ensure_pid_location_hook(pid);
                 }
@@ -507,16 +585,35 @@ impl WindowTracker {
             return false;
         }
 
-        if let Some(&cached) = self.pid_cache.get(&pid) {
-            return cached;
+        if let Some(entry) = self.pid_cache.get(&pid).copied() {
+            match entry.creation_time {
+                Some(cached_ct) => {
+                    if query_pid_creation_time(pid) == Some(cached_ct) {
+                        return entry.matches;
+                    }
+                    // Process exited or PID was recycled by a newer process: invalidate and re-query.
+                    self.pid_cache.remove(&pid);
+                }
+                None => {
+                    // Temporarily cached negative result (cleared on each periodic scan).
+                    return false;
+                }
+            }
         }
 
-        let matches = query_process_basename(pid)
-            .map(|name| config.matches_process(&name))
-            .unwrap_or(false);
+        let entry = match query_process_info(pid) {
+            Some((creation_time, basename)) => PidCacheEntry {
+                creation_time,
+                matches: config.matches_process(&basename),
+            },
+            None => PidCacheEntry {
+                creation_time: None,
+                matches: false,
+            },
+        };
 
-        self.pid_cache.insert(pid, matches);
-        matches
+        self.pid_cache.insert(pid, entry);
+        entry.matches
     }
 }
 
@@ -578,7 +675,7 @@ fn compute_target_bounds(
         return None;
     }
 
-    if maximized {
+    let work_area = if maximized {
         // When maximized, GetWindowRect includes the off-screen ~8px resize frame.
         // Intersecting with the monitor's work area gives the exact visible maximized rect immediately,
         // without waiting on Windows 11's DWM maximize animation.
@@ -589,16 +686,36 @@ fn compute_target_bounds(
                 ..Default::default()
             };
             if unsafe { GetMonitorInfoW(hmon, &mut mi).as_bool() } {
-                let work = mi.rcWork;
-                let clamped = RECT {
-                    left: wr.left.max(work.left),
-                    top: wr.top.max(work.top),
-                    right: wr.right.min(work.right),
-                    bottom: wr.bottom.min(work.bottom),
-                };
-                if clamped.right > clamped.left && clamped.bottom > clamped.top {
-                    return Some(clamped);
-                }
+                Some(mi.rcWork)
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    compute_target_bounds_from_rects(wr, work_area, maximized, insets)
+}
+
+fn compute_target_bounds_from_rects(
+    wr: RECT,
+    work_area: Option<RECT>,
+    maximized: bool,
+    insets: (i32, i32, i32, i32),
+) -> Option<RECT> {
+    if maximized {
+        if let Some(work) = work_area {
+            let clamped = RECT {
+                left: wr.left.max(work.left),
+                top: wr.top.max(work.top),
+                right: wr.right.min(work.right),
+                bottom: wr.bottom.min(work.bottom),
+            };
+            if clamped.right > clamped.left && clamped.bottom > clamped.top {
+                return Some(clamped);
             }
         }
     }
@@ -640,6 +757,10 @@ fn measure_sane_frame_insets(hwnd: HWND) -> Option<(i32, i32, i32, i32)> {
         return None;
     }
 
+    measure_sane_frame_insets_from_rects(wr, dwm)
+}
+
+fn measure_sane_frame_insets_from_rects(wr: RECT, dwm: RECT) -> Option<(i32, i32, i32, i32)> {
     let l = dwm.left - wr.left;
     let t = dwm.top - wr.top;
     let r = wr.right - dwm.right;
@@ -656,6 +777,20 @@ fn measure_sane_frame_insets(hwnd: HWND) -> Option<(i32, i32, i32, i32)> {
     }
 }
 
+fn is_window_in_movesize(hwnd: HWND) -> Option<bool> {
+    let tid = unsafe { GetWindowThreadProcessId(hwnd, None) };
+    if tid == 0 {
+        return None;
+    }
+    let mut info = GUITHREADINFO {
+        cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+        ..Default::default()
+    };
+    unsafe { GetGUIThreadInfo(tid, &mut info) }
+        .ok()
+        .map(|()| (info.flags.0 & GUI_INMOVESIZE.0) != 0)
+}
+
 fn get_window_class_name(hwnd: HWND) -> String {
     let mut buf = [0u16; 128];
     let len = unsafe { GetClassNameW(hwnd, &mut buf) };
@@ -665,25 +800,74 @@ fn get_window_class_name(hwnd: HWND) -> String {
     String::from_utf16_lossy(&buf[..len as usize])
 }
 
-fn query_process_basename(pid: u32) -> Option<String> {
-    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
-    let mut buf = vec![0u16; 512];
-    let mut len = buf.len() as u32;
-    let ok = unsafe {
-        QueryFullProcessImageNameW(handle, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len)
-    };
-    unsafe {
-        let _ = CloseHandle(handle);
-    }
-    if ok.is_err() || len == 0 {
-        return None;
-    }
+struct OwnedHandle(HANDLE);
 
-    let full_path = String::from_utf16_lossy(&buf[..len as usize]);
-    Path::new(&full_path)
-        .file_name()
-        .and_then(|s| s.to_str())
-        .map(|s| s.to_string())
+impl Drop for OwnedHandle {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+fn filetime_to_u64(ft: FILETIME) -> u64 {
+    ((ft.dwHighDateTime as u64) << 32) | (ft.dwLowDateTime as u64)
+}
+
+fn query_handle_creation_time(handle: HANDLE) -> Option<u64> {
+    let mut creation = FILETIME::default();
+    let mut exit = FILETIME::default();
+    let mut kernel = FILETIME::default();
+    let mut user = FILETIME::default();
+    unsafe { GetProcessTimes(handle, &mut creation, &mut exit, &mut kernel, &mut user) }
+        .ok()
+        .map(|()| filetime_to_u64(creation))
+}
+
+fn query_pid_creation_time(pid: u32) -> Option<u64> {
+    let handle = OwnedHandle(
+        unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?,
+    );
+    query_handle_creation_time(handle.0)
+}
+
+fn query_process_info(pid: u32) -> Option<(Option<u64>, String)> {
+    let handle = OwnedHandle(
+        unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?,
+    );
+    let creation_time = query_handle_creation_time(handle.0);
+
+    let mut cap = 512usize;
+    loop {
+        let mut buf = vec![0u16; cap];
+        let mut len = buf.len() as u32;
+        match unsafe {
+            QueryFullProcessImageNameW(
+                handle.0,
+                PROCESS_NAME_WIN32,
+                PWSTR(buf.as_mut_ptr()),
+                &mut len,
+            )
+        } {
+            Ok(()) if len > 0 => {
+                let full_path = String::from_utf16_lossy(&buf[..len as usize]);
+                let basename = Path::new(&full_path)
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .map(|s| s.to_string())?;
+                return Some((creation_time, basename));
+            }
+            Err(err)
+                if err.code() == ERROR_INSUFFICIENT_BUFFER.to_hresult()
+                    && cap < MAX_PROCESS_PATH_CHARS =>
+            {
+                cap = (cap * 2).min(MAX_PROCESS_PATH_CHARS);
+            }
+            _ => return None,
+        }
+    }
 }
 
 fn enumerate_top_level_windows() -> Vec<HWND> {
@@ -697,4 +881,121 @@ fn enumerate_top_level_windows() -> Vec<HWND> {
         let _ = EnumWindows(Some(enum_proc), LPARAM(&mut list as *mut Vec<HWND> as isize));
     }
     list
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn target_bounds_subtracts_frame_insets_for_normal_window() {
+        let wr = RECT {
+            left: 93,
+            top: 100,
+            right: 1107,
+            bottom: 807,
+        };
+        let rect = compute_target_bounds_from_rects(wr, None, false, (7, 0, 7, 7))
+            .expect("valid bounds");
+        assert_eq!(
+            rect,
+            RECT {
+                left: 100,
+                top: 100,
+                right: 1100,
+                bottom: 800
+            }
+        );
+    }
+
+    #[test]
+    fn target_bounds_clamps_maximized_window_to_work_area() {
+        let wr = RECT {
+            left: -8,
+            top: -8,
+            right: 1928,
+            bottom: 1048,
+        };
+        let work = RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1040,
+        };
+        let rect = compute_target_bounds_from_rects(wr, Some(work), true, (7, 0, 7, 7))
+            .expect("clamped maximized bounds");
+        assert_eq!(rect, work);
+    }
+
+    #[test]
+    fn target_bounds_falls_back_or_rejects_degenerate_rects() {
+        let tiny = RECT {
+            left: 10,
+            top: 10,
+            right: 20,
+            bottom: 20,
+        };
+        // Insets larger than the rect fall back to raw window rect
+        assert_eq!(
+            compute_target_bounds_from_rects(tiny, None, false, (10, 10, 10, 10)),
+            Some(tiny)
+        );
+        // Zero-area raw rect returns None
+        let empty = RECT {
+            left: 50,
+            top: 50,
+            right: 50,
+            bottom: 50,
+        };
+        assert_eq!(
+            compute_target_bounds_from_rects(empty, None, false, (0, 0, 0, 0)),
+            None
+        );
+    }
+
+    #[test]
+    fn frame_insets_accepts_normal_borders_and_rejects_dwm_animation_glitches() {
+        let wr = RECT {
+            left: 100,
+            top: 100,
+            right: 1100,
+            bottom: 800,
+        };
+        let dwm_normal = RECT {
+            left: 107,
+            top: 100,
+            right: 1093,
+            bottom: 793,
+        };
+        assert_eq!(
+            measure_sane_frame_insets_from_rects(wr, dwm_normal),
+            Some((7, 0, 7, 7))
+        );
+
+        let dwm_animation = RECT {
+            left: 150,
+            top: 100,
+            right: 1050,
+            bottom: 750,
+        };
+        assert_eq!(measure_sane_frame_insets_from_rects(wr, dwm_animation), None);
+
+        let dwm_negative = RECT {
+            left: 95,
+            top: 100,
+            right: 1100,
+            bottom: 800,
+        };
+        assert_eq!(measure_sane_frame_insets_from_rects(wr, dwm_negative), None);
+    }
+
+    #[test]
+    fn query_process_info_returns_creation_time_and_exe_name_for_self() {
+        let pid = std::process::id();
+        let (creation_time, basename) =
+            query_process_info(pid).expect("should query current test process");
+        assert!(creation_time.is_some());
+        assert_eq!(query_pid_creation_time(pid), creation_time);
+        assert!(basename.to_ascii_lowercase().ends_with(".exe"));
+    }
 }
