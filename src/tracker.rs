@@ -479,7 +479,7 @@ impl WindowTracker {
                     self.ensure_pid_location_hook(pid);
                 }
                 Err(err) => {
-                    eprintln!("[zed-backdrop] {err}");
+                    crate::diagnostics::log_error(&err);
                     return;
                 }
             }
