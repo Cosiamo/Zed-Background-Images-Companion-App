@@ -1,0 +1,148 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing Git tag to publish a release for (e.g. v0.4.2)'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release-windows:
+    name: Build & Publish Windows Release
+    runs-on: windows-latest
+    env:
+      RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+      CRATE_NAME: zed-backdrop
+
+    steps:
+      - name: Validate tag format
+        shell: pwsh
+        run: |
+          $tag = $env:RELEASE_TAG
+          if ($tag -notmatch '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$') {
+            throw "Invalid release tag '$tag'. Expected SemVer format like v0.4.3 or v0.5.0-rc.1."
+          }
+
+      - name: Checkout tagged source
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && format('refs/tags/{0}', inputs.tag) || github.ref }}
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Verify Cargo.toml version matches tag
+        shell: pwsh
+        run: |
+          $expectedVersion = $env:RELEASE_TAG.Substring(1)
+          $metadata = cargo metadata --no-deps --format-version 1 | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0) {
+            throw "cargo metadata failed with exit code $LASTEXITCODE"
+          }
+          $pkg = $metadata.packages | Where-Object { $_.name -eq $env:CRATE_NAME } | Select-Object -First 1
+          if (-not $pkg) {
+            throw "Package '$($env:CRATE_NAME)' not found in Cargo metadata."
+          }
+          if ($pkg.version -ne $expectedVersion) {
+            throw "Version mismatch: Git tag is '$($env:RELEASE_TAG)' (expected '$expectedVersion'), but Cargo.toml has '$($pkg.version)'."
+          }
+          Write-Host "Verified Cargo.toml version matches tag: $($pkg.version)"
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run unit tests
+        shell: pwsh
+        run: |
+          cargo test --locked
+          if ($LASTEXITCODE -ne 0) {
+            throw "cargo test failed with exit code $LASTEXITCODE"
+          }
+
+      - name: Build release binary
+        shell: pwsh
+        run: |
+          cargo build --release --locked
+          if ($LASTEXITCODE -ne 0) {
+            throw "cargo build --release failed with exit code $LASTEXITCODE"
+          }
+
+      - name: Package release assets
+        shell: pwsh
+        run: |
+          $ProgressPreference = 'SilentlyContinue'
+          $tag = $env:RELEASE_TAG
+          $crate = $env:CRATE_NAME
+          $distDir = "dist"
+          $stageDir = Join-Path $distDir "$crate-$tag-windows-x86_64"
+          $exeSource = "target/release/$crate.exe"
+          $standaloneExe = Join-Path $distDir "$crate-$tag-windows-x86_64.exe"
+          $zipPath = Join-Path $distDir "$crate-$tag-windows-x86_64.zip"
+          $checksumPath = Join-Path $distDir "SHA256SUMS.txt"
+
+          if (-not (Test-Path $exeSource)) {
+            throw "Expected release binary not found at $exeSource"
+          }
+
+          New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
+          Copy-Item -Path $exeSource -Destination (Join-Path $stageDir "$crate.exe")
+          if (Test-Path "README.md") {
+            Copy-Item -Path "README.md" -Destination (Join-Path $stageDir "README.md")
+          }
+          if (Test-Path "LICENSE") {
+            Copy-Item -Path "LICENSE" -Destination (Join-Path $stageDir "LICENSE")
+          }
+
+          Compress-Archive -Path (Join-Path $stageDir "*") -DestinationPath $zipPath -Force
+          Copy-Item -Path $exeSource -Destination $standaloneExe
+
+          $hashLines = foreach ($file in @($zipPath, $standaloneExe)) {
+            $hash = (Get-FileHash -Path $file -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$hash  $(Split-Path -Leaf $file)"
+          }
+          Set-Content -Path $checksumPath -Value $hashLines -Encoding utf8NoBOM
+
+          Write-Host "Packaged assets:"
+          Get-ChildItem -Path $distDir -File | Format-Table Name, Length -AutoSize
+
+      - name: Publish GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $tag = $env:RELEASE_TAG
+          $crate = $env:CRATE_NAME
+          $zipPath = "dist/$crate-$tag-windows-x86_64.zip"
+          $standaloneExe = "dist/$crate-$tag-windows-x86_64.exe"
+          $checksumPath = "dist/SHA256SUMS.txt"
+
+          $ghArgs = @(
+            "release", "create", $tag,
+            "--repo", $env:GITHUB_REPOSITORY,
+            "--title", "Zed Backdrop $tag",
+            "--verify-tag",
+            "--generate-notes"
+          )
+
+          if ($tag -like "*-*") {
+            $ghArgs += "--prerelease"
+          }
+
+          $ghArgs += @($zipPath, $standaloneExe, $checksumPath)
+
+          gh @ghArgs
+          if ($LASTEXITCODE -ne 0) {
+            throw "gh release create failed with exit code $LASTEXITCODE"
+          }
