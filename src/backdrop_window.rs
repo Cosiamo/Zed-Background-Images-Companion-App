@@ -1,3 +1,4 @@
+use crate::config::{AppConfig, RgbColor};
 use crate::renderer::{compute_cover_layout, PreparedImage, RectF};
 use std::ffi::c_void;
 use std::ptr;
@@ -26,12 +27,6 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 const BACKDROP_CLASS_NAME: PCWSTR = w!("ZedBackdropOverlayWindow");
-const DEFAULT_CLEAR_COLOR: D2D1_COLOR_F = D2D1_COLOR_F {
-    r: 0x1e as f32 / 255.0,
-    g: 0x1e as f32 / 255.0,
-    b: 0x2e as f32 / 255.0,
-    a: 1.0,
-};
 
 static REGISTER_BACKDROP_CLASS: Once = Once::new();
 
@@ -47,10 +42,12 @@ struct D2dPaintState {
     bitmap_generation: u64,
     img_w: u32,
     img_h: u32,
+    bg_color: RgbColor,
+    image_opacity: f32,
 }
 
 impl D2dPaintState {
-    fn new(factory: ID2D1Factory) -> Self {
+    fn new(factory: ID2D1Factory, config: &AppConfig) -> Self {
         Self {
             factory,
             target: None,
@@ -58,6 +55,8 @@ impl D2dPaintState {
             bitmap_generation: 0,
             img_w: 0,
             img_h: 0,
+            bg_color: config.background_rgb(),
+            image_opacity: config.image_opacity,
         }
     }
 
@@ -186,12 +185,19 @@ impl D2dPaintState {
             return true;
         };
 
+        let clear = D2D1_COLOR_F {
+            r: self.bg_color.r as f32 / 255.0,
+            g: self.bg_color.g as f32 / 255.0,
+            b: self.bg_color.b as f32 / 255.0,
+            a: 1.0,
+        };
+
         unsafe {
             rt.BeginDraw();
-            rt.Clear(Some(&DEFAULT_CLEAR_COLOR));
+            rt.Clear(Some(&clear));
 
             if let Some(bmp) = &self.bitmap {
-                if self.img_w > 0 && self.img_h > 0 {
+                if self.image_opacity > 0.001 && self.img_w > 0 && self.img_h > 0 {
                     let layout = compute_cover_layout(
                         self.img_w as f32,
                         self.img_h as f32,
@@ -203,7 +209,7 @@ impl D2dPaintState {
                     rt.DrawBitmap(
                         bmp,
                         Some(&dst),
-                        1.0,
+                        self.image_opacity,
                         D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
                         Some(&src),
                     );
@@ -235,7 +241,7 @@ pub struct BackdropWindow {
 }
 
 impl BackdropWindow {
-    pub fn create(factory: ID2D1Factory) -> Result<Self, String> {
+    pub fn create(factory: ID2D1Factory, config: &AppConfig) -> Result<Self, String> {
         ensure_class_registered()?;
 
         let hinstance = unsafe { GetModuleHandleW(None) }
@@ -261,7 +267,7 @@ impl BackdropWindow {
         }
         .map_err(|e| format!("CreateWindowExW for backdrop failed: {e}"))?;
 
-        let paint_state = Box::into_raw(Box::new(D2dPaintState::new(factory)));
+        let paint_state = Box::into_raw(Box::new(D2dPaintState::new(factory, config)));
         unsafe {
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, paint_state as isize);
         }
@@ -295,6 +301,7 @@ impl BackdropWindow {
         topmost: bool,
         verify_actual_rect: bool,
         image: Option<&PreparedImage>,
+        config: &AppConfig,
     ) {
         if topmost != self.last_topmost {
             let band = if topmost {
@@ -340,7 +347,7 @@ impl BackdropWindow {
                 .unwrap_or(true);
 
         let was_visible = self.visible;
-        let state_needs_redraw = self.bitmap_changed(image);
+        let state_needs_redraw = self.update_paint_params(image, config);
 
         if !was_visible || !z_order_ok || !rect_ok {
             let mut flags = SWP_NOACTIVATE | SWP_NOOWNERZORDER;
@@ -380,13 +387,14 @@ impl BackdropWindow {
 
         // Paint immediately on GPU whenever shown, resized, or appearance changed (avoids WM_PAINT starvation).
         if !was_visible || size_changed || state_needs_redraw || (verify_actual_rect && !rect_ok) {
-            self.paint_now(image);
+            self.paint_now(image, config);
         }
     }
 
-    pub fn force_rerender(&mut self, image: Option<&PreparedImage>) {
+    pub fn force_rerender(&mut self, image: Option<&PreparedImage>, config: &AppConfig) {
+        self.update_paint_params(image, config);
         if self.visible {
-            self.paint_now(image);
+            self.paint_now(image, config);
         }
     }
 
@@ -399,15 +407,23 @@ impl BackdropWindow {
         }
     }
 
-    fn bitmap_changed(&self, image: Option<&PreparedImage>) -> bool {
+    fn update_paint_params(&mut self, image: Option<&PreparedImage>, config: &AppConfig) -> bool {
+        let bg = config.background_rgb();
         let wanted_gen = image.map(|i| i.generation).unwrap_or(0);
         unsafe {
-            let state = &*self.paint_state;
-            state.bitmap_generation != wanted_gen || (image.is_some() && state.bitmap.is_none())
+            let state = &mut *self.paint_state;
+            let changed = state.bg_color != bg
+                || (state.image_opacity - config.image_opacity).abs() > 1e-4
+                || state.bitmap_generation != wanted_gen
+                || (image.is_some() && state.bitmap.is_none());
+
+            state.bg_color = bg;
+            state.image_opacity = config.image_opacity;
+            changed
         }
     }
 
-    fn paint_now(&mut self, image: Option<&PreparedImage>) {
+    fn paint_now(&mut self, image: Option<&PreparedImage>, config: &AppConfig) {
         let mut client = RECT::default();
         let (cw, ch) = if unsafe { GetClientRect(self.hwnd, &mut client) }.is_ok() {
             (
@@ -425,6 +441,9 @@ impl BackdropWindow {
 
         unsafe {
             let state = &mut *self.paint_state;
+            state.bg_color = config.background_rgb();
+            state.image_opacity = config.image_opacity;
+
             state.sync_resources(self.hwnd, cw, ch, image);
             if !state.draw_frame(self.hwnd) {
                 // Render target was lost (e.g. GPU reset/display switch); recreate and retry once.
