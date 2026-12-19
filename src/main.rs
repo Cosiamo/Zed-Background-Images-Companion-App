@@ -14,9 +14,12 @@ use crate::tray::{TrayCommand, TrayIcon, WM_TRAY_ICON};
 use std::cell::RefCell;
 use std::path::PathBuf;
 use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Foundation::{
+    CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, HWND, LPARAM, LRESULT, WPARAM,
+};
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::Accessibility::HWINEVENTHOOK;
 use windows::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
@@ -209,6 +212,30 @@ impl AppState {
     }
 }
 
+struct SingleInstanceGuard(HANDLE);
+
+impl Drop for SingleInstanceGuard {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+fn acquire_single_instance_guard() -> Option<SingleInstanceGuard> {
+    unsafe {
+        let handle =
+            CreateMutexW(None, false, w!("Local\\ZedBackdropCompanionSingleInstance")).ok()?;
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            let _ = CloseHandle(handle);
+            return None;
+        }
+        Some(SingleInstanceGuard(handle))
+    }
+}
+
 fn main() {
     if let Err(err) = run() {
         eprintln!("[zed-backdrop] fatal error: {err}");
@@ -228,6 +255,19 @@ fn run() -> Result<(), String> {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }
 
+    // Prevent duplicate background tray instances unless the user explicitly isolates target/config.
+    let _instance_guard = if cli.config_path.is_none() && cli.target_processes.is_empty() {
+        match acquire_single_instance_guard() {
+            Some(guard) => Some(guard),
+            None => {
+                eprintln!("[zed-backdrop] another instance is already running.");
+                return Ok(());
+            }
+        }
+    } else {
+        None
+    };
+
     unsafe {
         let hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         if hr.is_err() {
@@ -236,6 +276,11 @@ fn run() -> Result<(), String> {
     }
 
     let result = run_message_loop(cli);
+
+    // Ensure thread-local state (Direct2D COM objects, hooks, tray icon, backdrop windows) drops before CoUninitialize.
+    APP.with(|cell| {
+        *cell.borrow_mut() = None;
+    });
 
     unsafe {
         CoUninitialize();
@@ -453,6 +498,11 @@ unsafe extern "system" fn controller_wnd_proc(
         WM_DESTROY => {
             let _ = KillTimer(hwnd, TIMER_IDLE_ID);
             let _ = KillTimer(hwnd, TIMER_DRAG_ID);
+            APP.with(|cell| {
+                if let Ok(mut guard) = cell.try_borrow_mut() {
+                    *guard = None;
+                }
+            });
             PostQuitMessage(0);
             LRESULT(0)
         }
