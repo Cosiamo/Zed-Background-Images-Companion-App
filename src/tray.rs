@@ -198,6 +198,7 @@ pub fn show_context_menu(
     config: &AppConfig,
     tracked_count: usize,
     anchor: Option<POINT>,
+    dialog_open: bool,
 ) {
     unsafe {
         let Ok(menu) = CreatePopupMenu() else {
@@ -216,9 +217,14 @@ pub fn show_context_menu(
         append_string(menu, MF_STRING | MF_GRAYED, 0, &status_text);
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
 
+        let choose_flags = if dialog_open {
+            MF_STRING | MF_GRAYED
+        } else {
+            MF_STRING
+        };
         append_string(
             menu,
-            MF_STRING,
+            choose_flags,
             TrayCommand::ChooseImage.to_id(),
             "Choose Background Image...",
         );
@@ -313,7 +319,12 @@ pub fn show_context_menu(
         );
 
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-        append_string(menu, MF_STRING, TrayCommand::Exit.to_id(), "Exit");
+        let exit_flags = if dialog_open {
+            MF_STRING | MF_GRAYED
+        } else {
+            MF_STRING
+        };
+        append_string(menu, exit_flags, TrayCommand::Exit.to_id(), "Exit");
 
         let pt = match anchor {
             Some(p) if p.x != 0 || p.y != 0 => p,
