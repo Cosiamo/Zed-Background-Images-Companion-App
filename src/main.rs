@@ -37,6 +37,7 @@ thread_local! {
 
 struct AppState {
     controller_hwnd: HWND,
+    config_path: PathBuf,
     config: AppConfig,
     prepared_image: Option<PreparedImage>,
     image_generation: u64,
@@ -66,6 +67,12 @@ impl AppState {
             },
             None => None,
         };
+    }
+
+    fn save_config(&self) {
+        if let Err(err) = self.config.save(&self.config_path) {
+            eprintln!("[zed-backdrop] {err}");
+        }
     }
 
     fn tooltip_text(&self) -> String {
@@ -102,6 +109,7 @@ impl AppState {
         self.config.image_path = Some(path);
         self.config.enabled = true;
         self.load_configured_image();
+        self.save_config();
         self.tracker
             .rerender_all(self.prepared_image.as_ref(), &self.config);
         self.refresh_tray_tooltip();
@@ -116,12 +124,14 @@ impl AppState {
                 self.config.image_path = None;
                 self.prepared_image = None;
                 self.image_generation = self.image_generation.wrapping_add(1).max(1);
+                self.save_config();
                 self.tracker
                     .rerender_all(self.prepared_image.as_ref(), &self.config);
                 self.refresh_tray_tooltip();
             }
             TrayCommand::ToggleEnabled => {
                 self.config.enabled = !self.config.enabled;
+                self.save_config();
                 if self.config.enabled {
                     self.tracker
                         .rerender_all(self.prepared_image.as_ref(), &self.config);
@@ -133,12 +143,14 @@ impl AppState {
             }
             TrayCommand::SetFit(mode) => {
                 self.config.fit_mode = mode;
+                self.save_config();
                 // Pure GPU redraw — no image reload or re-upload needed.
                 self.tracker
                     .rerender_all(self.prepared_image.as_ref(), &self.config);
             }
             TrayCommand::SetOpacityPct(pct) => {
                 self.config.image_opacity = (pct as f32 / 100.0).clamp(0.0, 1.0);
+                self.save_config();
                 // Pure GPU redraw — no image reload or re-upload needed.
                 self.tracker
                     .rerender_all(self.prepared_image.as_ref(), &self.config);
@@ -175,13 +187,22 @@ fn run() -> Result<(), String> {
 }
 
 fn run_message_loop() -> Result<(), String> {
-    let config = AppConfig::default();
+    let config_path = AppConfig::default_config_path();
+    let config = AppConfig::load_or_create(&config_path)?;
+
+    eprintln!("[zed-backdrop] config: {}", config_path.display());
+    eprintln!(
+        "[zed-backdrop] target processes: {:?}",
+        config.target_processes
+    );
+
     let controller_hwnd = create_controller_window()?;
     let taskbar_created_msg = unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) };
     let tracker = WindowTracker::new()?;
 
     let mut state = AppState {
         controller_hwnd,
+        config_path,
         config,
         prepared_image: None,
         image_generation: 0,
