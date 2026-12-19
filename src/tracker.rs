@@ -104,6 +104,10 @@ impl WindowTracker {
         Ok(())
     }
 
+    pub fn tracked_count(&self) -> usize {
+        self.backdrops.len()
+    }
+
     pub fn is_dragging(&self) -> bool {
         self.active_drag_hwnd.is_some()
     }

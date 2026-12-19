@@ -1,0 +1,380 @@
+use crate::config::{AppConfig, FitMode};
+use crate::file_dialog::{as_pcwstr, to_wide_null};
+use std::ffi::c_void;
+use std::ptr;
+use windows::core::PCWSTR;
+use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
+use windows::Win32::Graphics::Gdi::{
+    CreateBitmap, CreateDIBSection, DeleteObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
+    DIB_RGB_COLORS, HBITMAP, HGDIOBJ,
+};
+use windows::Win32::UI::Shell::{
+    Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY,
+    NOTIFYICONDATAW,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    AppendMenuW, CreateIconIndirect, CreatePopupMenu, DestroyIcon, DestroyMenu, GetCursorPos,
+    LoadIconW, PostMessageW, SetForegroundWindow, TrackPopupMenuEx, HICON, HMENU, ICONINFO,
+    IDI_APPLICATION, MF_CHECKED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED,
+    TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON, WM_APP, WM_NULL,
+};
+
+pub const WM_TRAY_ICON: u32 = WM_APP + 1;
+const TRAY_ICON_ID: u32 = 1;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrayCommand {
+    ChooseImage,
+    ClearImage,
+    ToggleEnabled,
+    SetFit(FitMode),
+    SetOpacityPct(u32),
+    Exit,
+}
+
+impl TrayCommand {
+    pub fn to_id(self) -> usize {
+        match self {
+            TrayCommand::ChooseImage => 1001,
+            TrayCommand::ClearImage => 1002,
+            TrayCommand::ToggleEnabled => 1003,
+            TrayCommand::SetFit(FitMode::Cover) => 1101,
+            TrayCommand::SetFit(FitMode::Contain) => 1102,
+            TrayCommand::SetFit(FitMode::Fill) => 1103,
+            TrayCommand::SetFit(FitMode::Center) => 1104,
+            TrayCommand::SetOpacityPct(pct) => 1200 + pct as usize,
+            TrayCommand::Exit => 1999,
+        }
+    }
+
+    pub fn from_id(id: usize) -> Option<Self> {
+        match id {
+            1001 => Some(TrayCommand::ChooseImage),
+            1002 => Some(TrayCommand::ClearImage),
+            1003 => Some(TrayCommand::ToggleEnabled),
+            1101 => Some(TrayCommand::SetFit(FitMode::Cover)),
+            1102 => Some(TrayCommand::SetFit(FitMode::Contain)),
+            1103 => Some(TrayCommand::SetFit(FitMode::Fill)),
+            1104 => Some(TrayCommand::SetFit(FitMode::Center)),
+            1200..=1300 => Some(TrayCommand::SetOpacityPct((id - 1200) as u32)),
+            1999 => Some(TrayCommand::Exit),
+            _ => None,
+        }
+    }
+}
+
+pub struct TrayIcon {
+    hwnd: HWND,
+    icon: HICON,
+    owns_icon: bool,
+    added: bool,
+}
+
+impl TrayIcon {
+    pub fn create(hwnd: HWND, tooltip: &str) -> Result<Self, String> {
+        let (icon, owns_icon) = match create_custom_tray_icon() {
+            Some(custom) => (custom, true),
+            None => {
+                let fallback = unsafe { LoadIconW(None, IDI_APPLICATION) }
+                    .map_err(|e| format!("LoadIconW failed: {e}"))?;
+                (fallback, false)
+            }
+        };
+
+        let mut tray = Self {
+            hwnd,
+            icon,
+            owns_icon,
+            added: false,
+        };
+        tray.add(tooltip)?;
+        Ok(tray)
+    }
+
+    pub fn add(&mut self, tooltip: &str) -> Result<(), String> {
+        let nid = self.build_nid(tooltip);
+        let ok = unsafe { Shell_NotifyIconW(NIM_ADD, &nid) };
+        if !ok.as_bool() {
+            return Err("Shell_NotifyIconW(NIM_ADD) failed".to_string());
+        }
+        self.added = true;
+        Ok(())
+    }
+
+    pub fn update_tooltip(&self, tooltip: &str) {
+        if !self.added {
+            return;
+        }
+        let nid = self.build_nid(tooltip);
+        unsafe {
+            let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
+        }
+    }
+
+    fn build_nid(&self, tooltip: &str) -> NOTIFYICONDATAW {
+        let mut nid = NOTIFYICONDATAW {
+            cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+            hWnd: self.hwnd,
+            uID: TRAY_ICON_ID,
+            uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
+            uCallbackMessage: WM_TRAY_ICON,
+            hIcon: self.icon,
+            ..Default::default()
+        };
+
+        let wide: Vec<u16> = tooltip.encode_utf16().collect();
+        let max_chars = nid.szTip.len().saturating_sub(1);
+        let copy_len = wide.len().min(max_chars);
+        nid.szTip[..copy_len].copy_from_slice(&wide[..copy_len]);
+        nid.szTip[copy_len] = 0;
+
+        nid
+    }
+}
+
+impl Drop for TrayIcon {
+    fn drop(&mut self) {
+        if self.added {
+            let nid = NOTIFYICONDATAW {
+                cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+                hWnd: self.hwnd,
+                uID: TRAY_ICON_ID,
+                ..Default::default()
+            };
+            unsafe {
+                let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
+            }
+            self.added = false;
+        }
+        if self.owns_icon && !self.icon.is_invalid() {
+            unsafe {
+                let _ = DestroyIcon(self.icon);
+            }
+        }
+    }
+}
+
+pub fn show_context_menu(hwnd: HWND, config: &AppConfig, tracked_count: usize) {
+    unsafe {
+        let Ok(menu) = CreatePopupMenu() else {
+            return;
+        };
+
+        let status_text = if !config.enabled {
+            "Zed Backdrop (Paused)".to_string()
+        } else if tracked_count == 0 {
+            "Zed Backdrop — Waiting for Zed...".to_string()
+        } else if tracked_count == 1 {
+            "Zed Backdrop — Tracking 1 window".to_string()
+        } else {
+            format!("Zed Backdrop — Tracking {tracked_count} windows")
+        };
+        append_string(menu, MF_STRING | MF_GRAYED, 0, &status_text);
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+
+        append_string(
+            menu,
+            MF_STRING,
+            TrayCommand::ChooseImage.to_id(),
+            "Choose Background Image...",
+        );
+
+        let clear_flags = if config.image_path.is_some() {
+            MF_STRING
+        } else {
+            MF_STRING | MF_GRAYED
+        };
+        append_string(
+            menu,
+            clear_flags,
+            TrayCommand::ClearImage.to_id(),
+            "Clear Image (Solid Color)",
+        );
+
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+
+        let enabled_flag = if config.enabled {
+            MF_STRING | MF_CHECKED
+        } else {
+            MF_STRING | MF_UNCHECKED
+        };
+        append_string(menu, enabled_flag, TrayCommand::ToggleEnabled.to_id(), "Enabled");
+
+        // Fit Mode submenu
+        if let Ok(fit_menu) = CreatePopupMenu() {
+            for mode in FitMode::ALL {
+                let flag = if config.fit_mode == mode {
+                    MF_STRING | MF_CHECKED
+                } else {
+                    MF_STRING | MF_UNCHECKED
+                };
+                append_string(fit_menu, flag, TrayCommand::SetFit(mode).to_id(), mode.label());
+            }
+            append_submenu(menu, fit_menu, "Fit Mode");
+        }
+
+        // Image Visibility (opacity) submenu
+        if let Ok(opacity_menu) = CreatePopupMenu() {
+            let current_pct = (config.image_opacity * 100.0).round() as u32;
+            for pct in [15u32, 25, 40, 60, 80, 100] {
+                let checked = current_pct.abs_diff(pct) <= 3;
+                let flag = if checked {
+                    MF_STRING | MF_CHECKED
+                } else {
+                    MF_STRING | MF_UNCHECKED
+                };
+                let label = format!("{pct}%");
+                append_string(
+                    opacity_menu,
+                    flag,
+                    TrayCommand::SetOpacityPct(pct).to_id(),
+                    &label,
+                );
+            }
+            append_submenu(menu, opacity_menu, "Image Visibility");
+        }
+
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+        append_string(menu, MF_STRING, TrayCommand::Exit.to_id(), "Exit");
+
+        let mut pt = POINT::default();
+        let _ = GetCursorPos(&mut pt);
+
+        // Required by Win32 so clicking outside the popup menu dismisses it immediately.
+        let _ = SetForegroundWindow(hwnd);
+        let _ = TrackPopupMenuEx(
+            menu,
+            (TPM_LEFTALIGN | TPM_BOTTOMALIGN | TPM_RIGHTBUTTON).0,
+            pt.x,
+            pt.y,
+            hwnd,
+            None,
+        );
+        let _ = PostMessageW(hwnd, WM_NULL, WPARAM(0), LPARAM(0));
+        let _ = DestroyMenu(menu);
+    }
+}
+
+unsafe fn append_string(
+    menu: HMENU,
+    flags: windows::Win32::UI::WindowsAndMessaging::MENU_ITEM_FLAGS,
+    id: usize,
+    text: &str,
+) {
+    let wide = to_wide_null(text);
+    let _ = AppendMenuW(menu, flags, id, as_pcwstr(&wide));
+}
+
+unsafe fn append_submenu(parent: HMENU, sub: HMENU, text: &str) {
+    let wide = to_wide_null(text);
+    let _ = AppendMenuW(parent, MF_POPUP, sub.0 as usize, as_pcwstr(&wide));
+}
+
+/// Generates a clean 32x32 ARGB system tray icon in memory (no external .ico file required).
+fn create_custom_tray_icon() -> Option<HICON> {
+    const SIZE: i32 = 32;
+    let mut pixels = vec![0u8; (SIZE * SIZE * 4) as usize];
+
+    for y in 0..SIZE {
+        for x in 0..SIZE {
+            let fx = x as f32 + 0.5;
+            let fy = y as f32 + 0.5;
+
+            // Rounded square SDF centered at (16, 16), half-size 14, corner radius 6.
+            let dx = (fx - 16.0).abs() - 8.0;
+            let dy = (fy - 16.0).abs() - 8.0;
+            let dist = (dx.max(0.0).hypot(dy.max(0.0))) + dx.max(dy).min(0.0) - 6.0;
+
+            let idx = ((y * SIZE + x) * 4) as usize;
+            if dist > 0.5 {
+                // Transparent outside rounded square
+                pixels[idx..idx + 4].copy_from_slice(&[0, 0, 0, 0]);
+                continue;
+            }
+
+            let alpha = ((0.5 - dist).clamp(0.0, 1.0) * 255.0).round() as u8;
+
+            // Subtle twilight gradient background
+            let t = (fy / SIZE as f32).clamp(0.0, 1.0);
+            let mut r = (30.0 + 18.0 * t) as u8;
+            let mut g = (30.0 + 26.0 * t) as u8;
+            let mut b = (48.0 + 42.0 * t) as u8;
+
+            // Crisp border accent
+            if dist > -1.4 {
+                r = 116;
+                g = 199;
+                b = 236;
+            } else {
+                // Glowing accent circle (sun/moon) top-right
+                let sun_d = (fx - 21.5).hypot(fy - 10.5);
+                if sun_d < 3.4 {
+                    r = 249;
+                    g = 226;
+                    b = 175;
+                }
+
+                // Stylized twin mountain silhouette (wallpaper motif)
+                let peak1 = 23.0 - (fx - 11.5).abs() * 0.85;
+                let peak2 = 24.5 - (fx - 20.5).abs() * 0.72;
+                let ridge = peak1.min(peak2);
+                if fy >= ridge && fy <= 27.0 {
+                    r = 137;
+                    g = 180;
+                    b = 250;
+                }
+            }
+
+            // BGRA premultiplied-friendly layout
+            pixels[idx] = b;
+            pixels[idx + 1] = g;
+            pixels[idx + 2] = r;
+            pixels[idx + 3] = alpha;
+        }
+    }
+
+    let bmi = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: SIZE,
+            biHeight: -SIZE,
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+
+    unsafe {
+        let mut bits: *mut c_void = ptr::null_mut();
+        let color_bmp: HBITMAP =
+            CreateDIBSection(None, &bmi, DIB_RGB_COLORS, &mut bits, None, 0).ok()?;
+        if bits.is_null() || color_bmp.is_invalid() {
+            if !color_bmp.is_invalid() {
+                let _ = DeleteObject(HGDIOBJ(color_bmp.0));
+            }
+            return None;
+        }
+        ptr::copy_nonoverlapping(pixels.as_ptr(), bits as *mut u8, pixels.len());
+
+        // Monochrome mask bitmap (all zeros -> alpha channel in 32-bit DIB governs transparency)
+        let mask_bytes = vec![0u8; ((SIZE * SIZE) / 8) as usize];
+        let mask_bmp = CreateBitmap(SIZE, SIZE, 1, 1, Some(mask_bytes.as_ptr() as *const c_void));
+
+        let info = ICONINFO {
+            fIcon: true.into(),
+            xHotspot: 0,
+            yHotspot: 0,
+            hbmMask: mask_bmp,
+            hbmColor: color_bmp,
+        };
+
+        let icon = CreateIconIndirect(&info).ok();
+        let _ = DeleteObject(HGDIOBJ(color_bmp.0));
+        if !mask_bmp.is_invalid() {
+            let _ = DeleteObject(HGDIOBJ(mask_bmp.0));
+        }
+        icon
+    }
+}
