@@ -1,0 +1,511 @@
+use crate::renderer::{compute_cover_layout, PreparedImage, RectF};
+use std::ffi::c_void;
+use std::ptr;
+use std::sync::Once;
+use windows::core::{w, PCWSTR};
+use windows::Win32::Foundation::{D2DERR_RECREATE_TARGET, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Graphics::Direct2D::Common::{
+    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT, D2D_RECT_F, D2D_SIZE_U,
+};
+use windows::Win32::Graphics::Direct2D::{
+    D2D1CreateFactory, ID2D1Bitmap, ID2D1Factory, ID2D1HwndRenderTarget,
+    D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_BITMAP_PROPERTIES,
+    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_HWND_RENDER_TARGET_PROPERTIES,
+    D2D1_PRESENT_OPTIONS_IMMEDIATELY, D2D1_RENDER_TARGET_PROPERTIES,
+};
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
+use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, ValidateRect, PAINTSTRUCT};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, GetWindow, GetWindowLongPtrW,
+    GetWindowRect, RegisterClassExW, SetWindowLongPtrW, SetWindowPos, ShowWindow, GWLP_USERDATA,
+    GW_HWNDNEXT, HTTRANSPARENT, HWND_NOTOPMOST, HWND_TOPMOST, MA_NOACTIVATE, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE,
+    WM_ERASEBKGND, WM_MOUSEACTIVATE, WM_NCHITTEST, WM_PAINT, WNDCLASSEXW, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP,
+};
+
+const BACKDROP_CLASS_NAME: PCWSTR = w!("ZedBackdropOverlayWindow");
+const DEFAULT_CLEAR_COLOR: D2D1_COLOR_F = D2D1_COLOR_F {
+    r: 0x1e as f32 / 255.0,
+    g: 0x1e as f32 / 255.0,
+    b: 0x2e as f32 / 255.0,
+    a: 1.0,
+};
+
+static REGISTER_BACKDROP_CLASS: Once = Once::new();
+
+pub fn create_d2d_factory() -> Result<ID2D1Factory, String> {
+    unsafe { D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None) }
+        .map_err(|e| format!("D2D1CreateFactory failed: {e}"))
+}
+
+struct D2dPaintState {
+    factory: ID2D1Factory,
+    target: Option<ID2D1HwndRenderTarget>,
+    bitmap: Option<ID2D1Bitmap>,
+    bitmap_generation: u64,
+    img_w: u32,
+    img_h: u32,
+}
+
+impl D2dPaintState {
+    fn new(factory: ID2D1Factory) -> Self {
+        Self {
+            factory,
+            target: None,
+            bitmap: None,
+            bitmap_generation: 0,
+            img_w: 0,
+            img_h: 0,
+        }
+    }
+
+    fn ensure_target(&mut self, hwnd: HWND, width: u32, height: u32) -> bool {
+        let w = width.max(1);
+        let h = height.max(1);
+
+        if let Some(rt) = &self.target {
+            let cur = unsafe { rt.GetPixelSize() };
+            if cur.width != w || cur.height != h {
+                let res = unsafe { rt.Resize(&D2D_SIZE_U { width: w, height: h }) };
+                if res.is_err() {
+                    self.target = None;
+                    self.bitmap = None;
+                    self.bitmap_generation = 0;
+                } else {
+                    return true;
+                }
+            } else {
+                return true;
+            }
+        }
+
+        let rt_props = D2D1_RENDER_TARGET_PROPERTIES {
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+            },
+            dpiX: 96.0,
+            dpiY: 96.0,
+            ..Default::default()
+        };
+
+        let hwnd_props = D2D1_HWND_RENDER_TARGET_PROPERTIES {
+            hwnd,
+            pixelSize: D2D_SIZE_U { width: w, height: h },
+            presentOptions: D2D1_PRESENT_OPTIONS_IMMEDIATELY,
+        };
+
+        match unsafe { self.factory.CreateHwndRenderTarget(&rt_props, &hwnd_props) } {
+            Ok(rt) => {
+                unsafe {
+                    rt.SetDpi(96.0, 96.0);
+                }
+                self.target = Some(rt);
+                self.bitmap = None;
+                self.bitmap_generation = 0;
+                true
+            }
+            Err(err) => {
+                eprintln!("[zed-backdrop] CreateHwndRenderTarget failed: {err}");
+                false
+            }
+        }
+    }
+
+    fn sync_resources(&mut self, hwnd: HWND, width: u32, height: u32, image: Option<&PreparedImage>) {
+        if !self.ensure_target(hwnd, width, height) {
+            return;
+        }
+
+        let Some(prep) = image else {
+            self.bitmap = None;
+            self.bitmap_generation = 0;
+            self.img_w = 0;
+            self.img_h = 0;
+            return;
+        };
+
+        if self.bitmap.is_some() && self.bitmap_generation == prep.generation {
+            return;
+        }
+
+        let Some(rt) = &self.target else {
+            return;
+        };
+
+        let props = D2D1_BITMAP_PROPERTIES {
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+            },
+            dpiX: 96.0,
+            dpiY: 96.0,
+        };
+
+        match unsafe {
+            rt.CreateBitmap(
+                D2D_SIZE_U {
+                    width: prep.width,
+                    height: prep.height,
+                },
+                Some(prep.pbgra.as_ptr() as *const c_void),
+                prep.width * 4,
+                &props,
+            )
+        } {
+            Ok(bmp) => {
+                self.bitmap = Some(bmp);
+                self.bitmap_generation = prep.generation;
+                self.img_w = prep.width;
+                self.img_h = prep.height;
+            }
+            Err(err) => {
+                eprintln!("[zed-backdrop] Direct2D CreateBitmap failed: {err}");
+                self.bitmap = None;
+                self.bitmap_generation = 0;
+            }
+        }
+    }
+
+    /// Draws the current GPU bitmap onto `hwnd`. Returns `false` if the D2D target was lost.
+    fn draw_frame(&mut self, hwnd: HWND) -> bool {
+        let mut client = RECT::default();
+        if unsafe { GetClientRect(hwnd, &mut client) }.is_err() {
+            return true;
+        }
+        let cw = (client.right - client.left).max(1) as u32;
+        let ch = (client.bottom - client.top).max(1) as u32;
+
+        if !self.ensure_target(hwnd, cw, ch) {
+            return true;
+        }
+
+        let Some(rt) = &self.target else {
+            return true;
+        };
+
+        unsafe {
+            rt.BeginDraw();
+            rt.Clear(Some(&DEFAULT_CLEAR_COLOR));
+
+            if let Some(bmp) = &self.bitmap {
+                if self.img_w > 0 && self.img_h > 0 {
+                    let layout = compute_cover_layout(
+                        self.img_w as f32,
+                        self.img_h as f32,
+                        cw as f32,
+                        ch as f32,
+                    );
+                    let src = to_d2d_rect(layout.src);
+                    let dst = to_d2d_rect(layout.dst);
+                    rt.DrawBitmap(
+                        bmp,
+                        Some(&dst),
+                        1.0,
+                        D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                        Some(&src),
+                    );
+                }
+            }
+
+            match rt.EndDraw(None, None) {
+                Ok(()) => true,
+                Err(err) if err.code() == D2DERR_RECREATE_TARGET => {
+                    self.target = None;
+                    self.bitmap = None;
+                    self.bitmap_generation = 0;
+                    false
+                }
+                Err(_) => true,
+            }
+        }
+    }
+}
+
+pub struct BackdropWindow {
+    hwnd: HWND,
+    paint_state: *mut D2dPaintState,
+    visible: bool,
+    last_rect: Option<RECT>,
+    last_topmost: bool,
+    /// Cached invisible Windows frame borders `(left, top, right, bottom)` for the target window.
+    frame_insets: Option<(i32, i32, i32, i32)>,
+}
+
+impl BackdropWindow {
+    pub fn create(factory: ID2D1Factory) -> Result<Self, String> {
+        ensure_class_registered()?;
+
+        let hinstance = unsafe { GetModuleHandleW(None) }
+            .map_err(|e| format!("GetModuleHandleW failed: {e}"))?;
+
+        let ex_style = WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT;
+
+        let hwnd = unsafe {
+            CreateWindowExW(
+                ex_style,
+                BACKDROP_CLASS_NAME,
+                w!("Zed Backdrop"),
+                WS_POPUP,
+                0,
+                0,
+                1,
+                1,
+                None,
+                None,
+                hinstance,
+                None,
+            )
+        }
+        .map_err(|e| format!("CreateWindowExW for backdrop failed: {e}"))?;
+
+        let paint_state = Box::into_raw(Box::new(D2dPaintState::new(factory)));
+        unsafe {
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, paint_state as isize);
+        }
+
+        Ok(Self {
+            hwnd,
+            paint_state,
+            visible: false,
+            last_rect: None,
+            last_topmost: false,
+            frame_insets: None,
+        })
+    }
+
+    pub fn hwnd(&self) -> HWND {
+        self.hwnd
+    }
+
+    pub fn frame_insets(&self) -> Option<(i32, i32, i32, i32)> {
+        self.frame_insets
+    }
+
+    pub fn set_frame_insets(&mut self, insets: (i32, i32, i32, i32)) {
+        self.frame_insets = Some(insets);
+    }
+
+    pub fn sync_to_target(
+        &mut self,
+        target_hwnd: HWND,
+        rect: RECT,
+        topmost: bool,
+        verify_actual_rect: bool,
+        image: Option<&PreparedImage>,
+    ) {
+        if topmost != self.last_topmost {
+            let band = if topmost {
+                HWND_TOPMOST
+            } else {
+                HWND_NOTOPMOST
+            };
+            unsafe {
+                let _ = SetWindowPos(
+                    self.hwnd,
+                    band,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+                );
+            }
+            self.last_topmost = topmost;
+        }
+
+        let width = (rect.right - rect.left).max(1);
+        let height = (rect.bottom - rect.top).max(1);
+
+        let z_order_ok = unsafe {
+            GetWindow(target_hwnd, GW_HWNDNEXT)
+                .map(|next| next == self.hwnd)
+                .unwrap_or(false)
+        };
+
+        let mut rect_ok = self.last_rect == Some(rect);
+        if rect_ok && verify_actual_rect {
+            let mut actual = RECT::default();
+            if unsafe { GetWindowRect(self.hwnd, &mut actual) }.is_ok() && actual != rect {
+                rect_ok = false;
+            }
+        }
+
+        let size_changed = !rect_ok
+            && self
+                .last_rect
+                .map(|r| (r.right - r.left) != width || (r.bottom - r.top) != height)
+                .unwrap_or(true);
+
+        let was_visible = self.visible;
+        let state_needs_redraw = self.bitmap_changed(image);
+
+        if !was_visible || !z_order_ok || !rect_ok {
+            let mut flags = SWP_NOACTIVATE | SWP_NOOWNERZORDER;
+            if !was_visible {
+                flags |= SWP_SHOWWINDOW;
+            }
+            if z_order_ok {
+                flags |= SWP_NOZORDER;
+            }
+            if rect_ok {
+                flags |= SWP_NOMOVE | SWP_NOSIZE;
+            } else if !size_changed {
+                flags |= SWP_NOSIZE;
+            }
+
+            let insert_after = if z_order_ok {
+                HWND::default()
+            } else {
+                target_hwnd
+            };
+
+            unsafe {
+                let _ = SetWindowPos(
+                    self.hwnd,
+                    insert_after,
+                    rect.left,
+                    rect.top,
+                    width,
+                    height,
+                    flags,
+                );
+            }
+
+            self.visible = true;
+            self.last_rect = Some(rect);
+        }
+
+        // Paint immediately on GPU whenever shown, resized, or appearance changed (avoids WM_PAINT starvation).
+        if !was_visible || size_changed || state_needs_redraw || (verify_actual_rect && !rect_ok) {
+            self.paint_now(image);
+        }
+    }
+
+    pub fn hide(&mut self) {
+        if self.visible {
+            unsafe {
+                let _ = ShowWindow(self.hwnd, SW_HIDE);
+            }
+            self.visible = false;
+        }
+    }
+
+    fn bitmap_changed(&self, image: Option<&PreparedImage>) -> bool {
+        let wanted_gen = image.map(|i| i.generation).unwrap_or(0);
+        unsafe {
+            let state = &*self.paint_state;
+            state.bitmap_generation != wanted_gen || (image.is_some() && state.bitmap.is_none())
+        }
+    }
+
+    fn paint_now(&mut self, image: Option<&PreparedImage>) {
+        let mut client = RECT::default();
+        let (cw, ch) = if unsafe { GetClientRect(self.hwnd, &mut client) }.is_ok() {
+            (
+                (client.right - client.left).max(1) as u32,
+                (client.bottom - client.top).max(1) as u32,
+            )
+        } else if let Some(r) = self.last_rect {
+            (
+                (r.right - r.left).max(1) as u32,
+                (r.bottom - r.top).max(1) as u32,
+            )
+        } else {
+            (1, 1)
+        };
+
+        unsafe {
+            let state = &mut *self.paint_state;
+            state.sync_resources(self.hwnd, cw, ch, image);
+            if !state.draw_frame(self.hwnd) {
+                // Render target was lost (e.g. GPU reset/display switch); recreate and retry once.
+                state.sync_resources(self.hwnd, cw, ch, image);
+                let _ = state.draw_frame(self.hwnd);
+            }
+            let _ = ValidateRect(self.hwnd, None);
+        }
+    }
+}
+
+impl Drop for BackdropWindow {
+    fn drop(&mut self) {
+        unsafe {
+            SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0);
+            let _ = DestroyWindow(self.hwnd);
+            if !self.paint_state.is_null() {
+                drop(Box::from_raw(self.paint_state));
+                self.paint_state = ptr::null_mut();
+            }
+        }
+    }
+}
+
+fn to_d2d_rect(r: RectF) -> D2D_RECT_F {
+    D2D_RECT_F {
+        left: r.left,
+        top: r.top,
+        right: r.right,
+        bottom: r.bottom,
+    }
+}
+
+fn ensure_class_registered() -> Result<(), String> {
+    let mut register_err: Option<String> = None;
+
+    REGISTER_BACKDROP_CLASS.call_once(|| {
+        let hinstance = match unsafe { GetModuleHandleW(None) } {
+            Ok(h) => h,
+            Err(e) => {
+                register_err = Some(format!("GetModuleHandleW failed: {e}"));
+                return;
+            }
+        };
+
+        let wc = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(backdrop_wnd_proc),
+            hInstance: hinstance.into(),
+            lpszClassName: BACKDROP_CLASS_NAME,
+            ..Default::default()
+        };
+
+        if unsafe { RegisterClassExW(&wc) } == 0 {
+            register_err = Some("RegisterClassExW for backdrop window failed".to_string());
+        }
+    });
+
+    if let Some(err) = register_err {
+        Err(err)
+    } else {
+        Ok(())
+    }
+}
+
+unsafe extern "system" fn backdrop_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_ERASEBKGND => LRESULT(1),
+        WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+        WM_NCHITTEST => LRESULT(HTTRANSPARENT as isize),
+        WM_PAINT => {
+            let mut ps = PAINTSTRUCT::default();
+            let hdc = BeginPaint(hwnd, &mut ps);
+            if !hdc.is_invalid() {
+                let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut D2dPaintState;
+                if !ptr.is_null() {
+                    let _ = (*ptr).draw_frame(hwnd);
+                }
+                let _ = EndPaint(hwnd, &ps);
+            }
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
