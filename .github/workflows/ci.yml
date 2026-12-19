@@ -1,0 +1,61 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - canary
+      - master
+      - 'release/**'
+  pull_request:
+    branches:
+      - canary
+      - master
+      - 'release/**'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check-windows:
+    name: Format, Clippy & Test (Windows)
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v6
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        shell: pwsh
+        run: |
+          cargo fmt --all -- --check
+          if ($LASTEXITCODE -ne 0) {
+            throw "cargo fmt check failed with exit code $LASTEXITCODE"
+          }
+
+      - name: Run Clippy
+        shell: pwsh
+        run: |
+          cargo clippy --all-targets --locked -- -D warnings
+          if ($LASTEXITCODE -ne 0) {
+            throw "cargo clippy failed with exit code $LASTEXITCODE"
+          }
+
+      - name: Run unit tests
+        shell: pwsh
+        run: |
+          cargo test --locked
+          if ($LASTEXITCODE -ne 0) {
+            throw "cargo test failed with exit code $LASTEXITCODE"
+          }

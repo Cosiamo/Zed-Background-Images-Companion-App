@@ -49,7 +49,12 @@ fn append_log_line(level: &str, msg: &str) {
     let _ = append_log_line_to(&path, level, msg, MAX_LOG_BYTES);
 }
 
-fn append_log_line_to(path: &PathBuf, level: &str, msg: &str, max_bytes: u64) -> std::io::Result<()> {
+fn append_log_line_to(
+    path: &PathBuf,
+    level: &str,
+    msg: &str,
+    max_bytes: u64,
+) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             fs::create_dir_all(parent)?;
@@ -79,16 +84,19 @@ mod tests {
 
     #[test]
     fn log_rotates_when_exceeding_max_bytes() {
-        let dir = std::env::temp_dir().join(format!(
-            "zed_backdrop_log_test_{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("zed_backdrop_log_test_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let log_path = dir.join("app.log");
         let rotated_path = dir.join("app.log.old");
 
-        append_log_line_to(&log_path, "INFO", "first entry that fills the tiny limit", 20)
-            .expect("first write");
+        append_log_line_to(
+            &log_path,
+            "INFO",
+            "first entry that fills the tiny limit",
+            20,
+        )
+        .expect("first write");
         assert!(log_path.exists());
         assert!(!rotated_path.exists());
 

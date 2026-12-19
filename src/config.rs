@@ -4,9 +4,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum FitMode {
+    #[default]
     Cover,
     Contain,
     Fill,
@@ -28,12 +29,6 @@ impl FitMode {
             FitMode::Fill => "Fill (Stretch)",
             FitMode::Center => "Center (Original Size)",
         }
-    }
-}
-
-impl Default for FitMode {
-    fn default() -> Self {
-        FitMode::Cover
     }
 }
 
@@ -244,7 +239,10 @@ impl AppConfig {
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
                 fs::create_dir_all(parent).map_err(|e| {
-                    format!("failed to create config directory {}: {e}", parent.display())
+                    format!(
+                        "failed to create config directory {}: {e}",
+                        parent.display()
+                    )
                 })?;
             }
         }
@@ -436,9 +434,9 @@ impl CliOptions {
                     opts.image_opacity = Some(parsed);
                 }
                 "--blur" => {
-                    let val = iter.next().ok_or_else(|| {
-                        "--blur requires an integer between 0 and 40".to_string()
-                    })?;
+                    let val = iter
+                        .next()
+                        .ok_or_else(|| "--blur requires an integer between 0 and 40".to_string())?;
                     let parsed: u32 = val
                         .parse()
                         .map_err(|_| format!("invalid --blur value '{val}'"))?;
@@ -690,10 +688,8 @@ mod tests {
 
     #[test]
     fn atomic_save_replaces_existing_file_without_leaving_temp_file() {
-        let dir = std::env::temp_dir().join(format!(
-            "zed_backdrop_atomic_test_{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("zed_backdrop_atomic_test_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let cfg_path = dir.join("config.json");
 
