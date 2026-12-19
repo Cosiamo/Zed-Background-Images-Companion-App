@@ -1,10 +1,12 @@
-use crate::backdrop_window::BackdropWindow;
+use crate::backdrop_window::{create_d2d_factory, BackdropWindow};
 use crate::config::AppConfig;
+use crate::renderer::PreparedImage;
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::path::Path;
 use windows::core::PWSTR;
 use windows::Win32::Foundation::{CloseHandle, BOOL, HWND, LPARAM, RECT};
+use windows::Win32::Graphics::Direct2D::ID2D1Factory;
 use windows::Win32::Graphics::Dwm::{
     DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
 };
@@ -40,6 +42,7 @@ pub type WinEventCallback = unsafe extern "system" fn(
 );
 
 pub struct WindowTracker {
+    d2d_factory: ID2D1Factory,
     /// Keyed by target HWND raw pointer value (`hwnd.0 as isize`).
     backdrops: HashMap<isize, BackdropWindow>,
     /// Cache mapping PID -> whether process matches `config.target_processes`.
@@ -54,8 +57,10 @@ pub struct WindowTracker {
 }
 
 impl WindowTracker {
-    pub fn new() -> Self {
-        Self {
+    pub fn new() -> Result<Self, String> {
+        let d2d_factory = create_d2d_factory()?;
+        Ok(Self {
+            d2d_factory,
             backdrops: HashMap::new(),
             pid_cache: HashMap::new(),
             global_hooks: Vec::new(),
@@ -63,7 +68,7 @@ impl WindowTracker {
             callback: None,
             active_drag_hwnd: None,
             tick_counter: 0,
-        }
+        })
     }
 
     pub fn install_hooks(&mut self, callback: WinEventCallback) -> Result<(), String> {
@@ -112,6 +117,7 @@ impl WindowTracker {
         &mut self,
         event: u32,
         hwnd: HWND,
+        image: Option<&PreparedImage>,
         config: &AppConfig,
     ) -> Option<bool> {
         if hwnd.is_invalid() || self.is_own_backdrop(hwnd) {
@@ -143,21 +149,21 @@ impl WindowTracker {
                 }
                 EVENT_SYSTEM_MOVESIZESTART => {
                     self.active_drag_hwnd = Some(key);
-                    self.sync_target_window(hwnd, false, false, config);
+                    self.sync_target_window(hwnd, false, false, image, config);
                     return Some(true);
                 }
                 EVENT_SYSTEM_MOVESIZEEND => {
                     let was_dragging = self.active_drag_hwnd.take().is_some();
                     // Re-validate frame insets and exact position when drag/resize finishes.
-                    self.sync_target_window(hwnd, true, true, config);
+                    self.sync_target_window(hwnd, true, true, image, config);
                     return if was_dragging { Some(false) } else { None };
                 }
                 EVENT_OBJECT_LOCATIONCHANGE => {
                     // Ultra-fast drag path: zero DWM IPC, uses cached frame insets + GetWindowRect.
-                    self.sync_target_window(hwnd, false, false, config);
+                    self.sync_target_window(hwnd, false, false, image, config);
                 }
                 _ => {
-                    self.sync_target_window(hwnd, true, false, config);
+                    self.sync_target_window(hwnd, true, false, image, config);
                 }
             }
             return None;
@@ -167,10 +173,10 @@ impl WindowTracker {
         // and re-sync Z-order of currently tracked backdrops.
         if event == EVENT_SYSTEM_FOREGROUND || event == EVENT_OBJECT_REORDER {
             if config.enabled && self.is_target_window(hwnd, config) {
-                self.sync_target_window(hwnd, true, true, config);
+                self.sync_target_window(hwnd, true, true, image, config);
             }
             if !self.backdrops.is_empty() && !self.is_dragging() {
-                self.sync_all_tracked(false, false, config);
+                self.sync_all_tracked(false, false, image, config);
             }
             return None;
         }
@@ -182,21 +188,21 @@ impl WindowTracker {
         ) && config.enabled
             && self.is_target_window(hwnd, config)
         {
-            self.sync_target_window(hwnd, true, true, config);
+            self.sync_target_window(hwnd, true, true, image, config);
         }
 
         None
     }
 
     /// High-frequency (~120Hz) sync invoked only while a tracked Zed window is actively dragged/resized.
-    pub fn on_drag_tick(&mut self, config: &AppConfig) {
+    pub fn on_drag_tick(&mut self, image: Option<&PreparedImage>, config: &AppConfig) {
         if let Some(key) = self.active_drag_hwnd {
             let hwnd = key_to_hwnd(key);
-            self.sync_target_window(hwnd, false, false, config);
+            self.sync_target_window(hwnd, false, false, image, config);
         }
     }
 
-    pub fn scan_all_windows(&mut self, config: &AppConfig) {
+    pub fn scan_all_windows(&mut self, image: Option<&PreparedImage>, config: &AppConfig) {
         if !config.enabled {
             self.hide_all();
             return;
@@ -208,7 +214,7 @@ impl WindowTracker {
                 continue;
             }
             if self.is_target_window(hwnd, config) {
-                self.sync_target_window(hwnd, true, true, config);
+                self.sync_target_window(hwnd, true, true, image, config);
             }
         }
 
@@ -219,12 +225,13 @@ impl WindowTracker {
         &mut self,
         refresh_insets: bool,
         verify_actual_rect: bool,
+        image: Option<&PreparedImage>,
         config: &AppConfig,
     ) {
         let keys: Vec<isize> = self.backdrops.keys().copied().collect();
         for key in keys {
             let hwnd = key_to_hwnd(key);
-            self.sync_target_window(hwnd, refresh_insets, verify_actual_rect, config);
+            self.sync_target_window(hwnd, refresh_insets, verify_actual_rect, image, config);
         }
     }
 
@@ -236,14 +243,14 @@ impl WindowTracker {
     }
 
     /// Periodic maintenance tick (~250ms when idle).
-    pub fn on_idle_tick(&mut self, config: &AppConfig) {
+    pub fn on_idle_tick(&mut self, image: Option<&PreparedImage>, config: &AppConfig) {
         self.tick_counter = self.tick_counter.wrapping_add(1);
 
         // Verify tracked windows, virtual-desktop cloaking, and exact rect alignment every 250ms.
         self.prune_dead_windows(config);
         if config.enabled && !self.is_dragging() {
             let refresh_insets = self.tick_counter % 4 == 0;
-            self.sync_all_tracked(refresh_insets, true, config);
+            self.sync_all_tracked(refresh_insets, true, image, config);
         }
 
         // Every ~1.5s, scan for newly opened Zed windows and trim stale PID hooks/cache.
@@ -252,7 +259,7 @@ impl WindowTracker {
                 self.pid_cache.clear();
             }
             if config.enabled {
-                self.scan_all_windows(config);
+                self.scan_all_windows(image, config);
             }
             self.prune_unused_pid_hooks();
         }
@@ -334,6 +341,7 @@ impl WindowTracker {
         target_hwnd: HWND,
         refresh_insets: bool,
         verify_actual_rect: bool,
+        image: Option<&PreparedImage>,
         config: &AppConfig,
     ) {
         let key = hwnd_key(target_hwnd);
@@ -364,7 +372,7 @@ impl WindowTracker {
         let maximized = unsafe { IsZoomed(target_hwnd).as_bool() };
 
         if !self.backdrops.contains_key(&key) {
-            match BackdropWindow::create() {
+            match BackdropWindow::create(self.d2d_factory.clone()) {
                 Ok(win) => {
                     self.backdrops.insert(key, win);
                     let mut pid = 0u32;
@@ -417,6 +425,7 @@ impl WindowTracker {
                 rect,
                 topmost,
                 verify_actual_rect || maximized,
+                image,
             );
         }
     }

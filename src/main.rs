@@ -1,12 +1,15 @@
 mod backdrop_window;
 mod config;
+mod renderer;
 mod tracker;
 
 use crate::config::AppConfig;
+use crate::renderer::PreparedImage;
 use crate::tracker::WindowTracker;
 use std::cell::RefCell;
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Accessibility::HWINEVENTHOOK;
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -28,10 +31,34 @@ thread_local! {
 struct AppState {
     controller_hwnd: HWND,
     config: AppConfig,
+    prepared_image: Option<PreparedImage>,
+    image_generation: u64,
     tracker: WindowTracker,
 }
 
 impl AppState {
+    fn load_configured_image(&mut self) {
+        self.image_generation = self.image_generation.wrapping_add(1).max(1);
+        self.prepared_image = match &self.config.image_path {
+            Some(path) => match PreparedImage::load_and_prepare(path, self.image_generation) {
+                Ok(img) => {
+                    eprintln!(
+                        "[zed-backdrop] prepared image: {} ({}x{})",
+                        path.display(),
+                        img.width,
+                        img.height
+                    );
+                    Some(img)
+                }
+                Err(err) => {
+                    eprintln!("[zed-backdrop] {err}");
+                    None
+                }
+            },
+            None => None,
+        };
+    }
+
     fn set_drag_timer(&self, active: bool) {
         unsafe {
             if active {
@@ -51,17 +78,40 @@ fn main() {
 }
 
 fn run() -> Result<(), String> {
+    unsafe {
+        let hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        if hr.is_err() {
+            return Err(format!("CoInitializeEx failed: {hr:?}"));
+        }
+    }
+
+    let result = run_message_loop();
+
+    unsafe {
+        CoUninitialize();
+    }
+
+    result
+}
+
+fn run_message_loop() -> Result<(), String> {
     let config = AppConfig::default();
     let controller_hwnd = create_controller_window()?;
-    let mut tracker = WindowTracker::new();
-    tracker.install_hooks(win_event_proc)?;
-    tracker.scan_all_windows(&config);
+    let tracker = WindowTracker::new()?;
 
-    let state = AppState {
+    let mut state = AppState {
         controller_hwnd,
         config,
+        prepared_image: None,
+        image_generation: 0,
         tracker,
     };
+
+    state.load_configured_image();
+    state.tracker.install_hooks(win_event_proc)?;
+    state
+        .tracker
+        .scan_all_windows(state.prepared_image.as_ref(), &state.config);
 
     APP.with(|cell| {
         *cell.borrow_mut() = Some(state);
@@ -133,7 +183,12 @@ unsafe extern "system" fn win_event_proc(
     APP.with(|cell| {
         if let Ok(mut guard) = cell.try_borrow_mut() {
             if let Some(app) = guard.as_mut() {
-                if let Some(drag_active) = app.tracker.handle_win_event(event, hwnd, &app.config) {
+                if let Some(drag_active) = app.tracker.handle_win_event(
+                    event,
+                    hwnd,
+                    app.prepared_image.as_ref(),
+                    &app.config,
+                ) {
                     app.set_drag_timer(drag_active);
                 }
             }
@@ -153,7 +208,8 @@ unsafe extern "system" fn controller_wnd_proc(
                 if let Ok(mut guard) = cell.try_borrow_mut() {
                     if let Some(app) = guard.as_mut() {
                         if app.tracker.is_dragging() {
-                            app.tracker.on_drag_tick(&app.config);
+                            app.tracker
+                                .on_drag_tick(app.prepared_image.as_ref(), &app.config);
                         } else {
                             app.set_drag_timer(false);
                         }
@@ -166,7 +222,8 @@ unsafe extern "system" fn controller_wnd_proc(
             APP.with(|cell| {
                 if let Ok(mut guard) = cell.try_borrow_mut() {
                     if let Some(app) = guard.as_mut() {
-                        app.tracker.on_idle_tick(&app.config);
+                        app.tracker
+                            .on_idle_tick(app.prepared_image.as_ref(), &app.config);
                     }
                 }
             });
