@@ -1,4 +1,4 @@
-use crate::backdrop_window::{create_d2d_factory, BackdropWindow};
+use crate::backdrop_window::{create_d2d_factory, BackdropWindow, TargetPlacement};
 use crate::config::AppConfig;
 use crate::renderer::PreparedImage;
 use std::collections::{HashMap, HashSet};
@@ -23,9 +23,9 @@ use windows::Win32::System::Threading::{
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetClassNameW, GetGUIThreadInfo, GetWindow, GetWindowLongW, GetWindowRect,
-    GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, IsZoomed,
-    EVENT_OBJECT_CREATE, EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE, EVENT_OBJECT_LOCATIONCHANGE,
-    EVENT_OBJECT_REORDER, EVENT_OBJECT_SHOW, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND,
+    GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, IsZoomed, EVENT_OBJECT_CREATE,
+    EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE, EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_REORDER,
+    EVENT_OBJECT_SHOW, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND,
     EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MOVESIZESTART,
     GUITHREADINFO, GUI_INMOVESIZE, GWL_EXSTYLE, GWL_STYLE, GW_OWNER, WINEVENT_OUTOFCONTEXT,
     WINEVENT_SKIPOWNPROCESS, WS_CHILD, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
@@ -315,7 +315,8 @@ impl WindowTracker {
         // Verify tracked windows, virtual-desktop cloaking, and exact rect alignment.
         self.prune_dead_windows(config);
         if config.enabled && !self.is_dragging() {
-            let refresh_insets = now.duration_since(self.last_inset_refresh) >= INSET_REFRESH_INTERVAL;
+            let refresh_insets =
+                now.duration_since(self.last_inset_refresh) >= INSET_REFRESH_INTERVAL;
             if refresh_insets {
                 self.last_inset_refresh = now;
             }
@@ -328,7 +329,8 @@ impl WindowTracker {
             self.last_full_scan = now;
             // Drop negative/unqueryable entries each scan so elevated/transient failures never stick,
             // and cap total cache size.
-            self.pid_cache.retain(|_, entry| entry.creation_time.is_some() && entry.matches);
+            self.pid_cache
+                .retain(|_, entry| entry.creation_time.is_some() && entry.matches);
             if self.pid_cache.len() > 256 {
                 self.pid_cache.clear();
             }
@@ -449,9 +451,9 @@ impl WindowTracker {
             return;
         }
 
-        let visible = unsafe {
-            IsWindowVisible(target_hwnd).as_bool() && !IsIconic(target_hwnd).as_bool()
-        } && !is_window_cloaked(target_hwnd);
+        let visible =
+            unsafe { IsWindowVisible(target_hwnd).as_bool() && !IsIconic(target_hwnd).as_bool() }
+                && !is_window_cloaked(target_hwnd);
 
         if !visible {
             if self.active_drag_hwnd == Some(key) {
@@ -518,11 +520,13 @@ impl WindowTracker {
 
         if let Some(backdrop) = self.backdrops.get_mut(&key) {
             backdrop.sync_to_target(
-                target_hwnd,
-                rect,
-                maximized,
-                topmost,
-                verify_actual_rect || maximized,
+                TargetPlacement {
+                    hwnd: target_hwnd,
+                    rect,
+                    maximized,
+                    topmost,
+                    verify_actual_rect: verify_actual_rect || maximized,
+                },
                 image,
                 config,
             );
@@ -567,13 +571,8 @@ impl WindowTracker {
         }
 
         let mut wr = RECT::default();
-        if unsafe { GetWindowRect(hwnd, &mut wr) }.is_ok()
-            && ((wr.right - wr.left) < MIN_WINDOW_SIZE || (wr.bottom - wr.top) < MIN_WINDOW_SIZE)
-        {
-            return false;
-        }
-
-        true
+        !(unsafe { GetWindowRect(hwnd, &mut wr) }.is_ok()
+            && ((wr.right - wr.left) < MIN_WINDOW_SIZE || (wr.bottom - wr.top) < MIN_WINDOW_SIZE))
     }
 
     fn matches_target_process(&mut self, hwnd: HWND, config: &AppConfig) -> bool {
@@ -827,16 +826,14 @@ fn query_handle_creation_time(handle: HANDLE) -> Option<u64> {
 }
 
 fn query_pid_creation_time(pid: u32) -> Option<u64> {
-    let handle = OwnedHandle(
-        unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?,
-    );
+    let handle =
+        OwnedHandle(unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?);
     query_handle_creation_time(handle.0)
 }
 
 fn query_process_info(pid: u32) -> Option<(Option<u64>, String)> {
-    let handle = OwnedHandle(
-        unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?,
-    );
+    let handle =
+        OwnedHandle(unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?);
     let creation_time = query_handle_creation_time(handle.0);
 
     let mut cap = 512usize;
@@ -878,7 +875,10 @@ fn enumerate_top_level_windows() -> Vec<HWND> {
         BOOL(1)
     }
     unsafe {
-        let _ = EnumWindows(Some(enum_proc), LPARAM(&mut list as *mut Vec<HWND> as isize));
+        let _ = EnumWindows(
+            Some(enum_proc),
+            LPARAM(&mut list as *mut Vec<HWND> as isize),
+        );
     }
     list
 }
@@ -895,8 +895,8 @@ mod tests {
             right: 1107,
             bottom: 807,
         };
-        let rect = compute_target_bounds_from_rects(wr, None, false, (7, 0, 7, 7))
-            .expect("valid bounds");
+        let rect =
+            compute_target_bounds_from_rects(wr, None, false, (7, 0, 7, 7)).expect("valid bounds");
         assert_eq!(
             rect,
             RECT {
@@ -978,7 +978,10 @@ mod tests {
             right: 1050,
             bottom: 750,
         };
-        assert_eq!(measure_sane_frame_insets_from_rects(wr, dwm_animation), None);
+        assert_eq!(
+            measure_sane_frame_insets_from_rects(wr, dwm_animation),
+            None
+        );
 
         let dwm_negative = RECT {
             left: 95,

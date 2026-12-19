@@ -77,7 +77,12 @@ impl D2dPaintState {
         if let Some(rt) = &self.target {
             let cur = unsafe { rt.GetPixelSize() };
             if cur.width != w || cur.height != h {
-                let res = unsafe { rt.Resize(&D2D_SIZE_U { width: w, height: h }) };
+                let res = unsafe {
+                    rt.Resize(&D2D_SIZE_U {
+                        width: w,
+                        height: h,
+                    })
+                };
                 if res.is_err() {
                     self.target = None;
                     self.bitmap = None;
@@ -102,7 +107,10 @@ impl D2dPaintState {
 
         let hwnd_props = D2D1_HWND_RENDER_TARGET_PROPERTIES {
             hwnd,
-            pixelSize: D2D_SIZE_U { width: w, height: h },
+            pixelSize: D2D_SIZE_U {
+                width: w,
+                height: h,
+            },
             presentOptions: D2D1_PRESENT_OPTIONS_IMMEDIATELY,
         };
 
@@ -123,7 +131,13 @@ impl D2dPaintState {
         }
     }
 
-    fn sync_resources(&mut self, hwnd: HWND, width: u32, height: u32, image: Option<&PreparedImage>) {
+    fn sync_resources(
+        &mut self,
+        hwnd: HWND,
+        width: u32,
+        height: u32,
+        image: Option<&PreparedImage>,
+    ) {
         if !self.ensure_target(hwnd, width, height) {
             return;
         }
@@ -241,6 +255,14 @@ impl D2dPaintState {
     }
 }
 
+pub struct TargetPlacement {
+    pub hwnd: HWND,
+    pub rect: RECT,
+    pub maximized: bool,
+    pub topmost: bool,
+    pub verify_actual_rect: bool,
+}
+
 pub struct BackdropWindow {
     hwnd: HWND,
     paint_state: *mut RefCell<D2dPaintState>,
@@ -288,9 +310,8 @@ impl BackdropWindow {
 
         disable_dwm_transitions(hwnd);
 
-        let paint_state = Box::into_raw(Box::new(RefCell::new(D2dPaintState::new(
-            factory, config,
-        ))));
+        let paint_state =
+            Box::into_raw(Box::new(RefCell::new(D2dPaintState::new(factory, config))));
         unsafe {
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, paint_state as isize);
         }
@@ -363,14 +384,17 @@ impl BackdropWindow {
 
     pub fn sync_to_target(
         &mut self,
-        target_hwnd: HWND,
-        rect: RECT,
-        maximized: bool,
-        topmost: bool,
-        verify_actual_rect: bool,
+        target: TargetPlacement,
         image: Option<&PreparedImage>,
         config: &AppConfig,
     ) {
+        let TargetPlacement {
+            hwnd: target_hwnd,
+            rect,
+            maximized,
+            topmost,
+            verify_actual_rect,
+        } = target;
         self.set_window_opacity(config.window_opacity);
 
         let want_rounded = !maximized;

@@ -248,7 +248,12 @@ pub fn show_context_menu(
         } else {
             MF_STRING | MF_UNCHECKED
         };
-        append_string(menu, enabled_flag, TrayCommand::ToggleEnabled.to_id(), "Enabled");
+        append_string(
+            menu,
+            enabled_flag,
+            TrayCommand::ToggleEnabled.to_id(),
+            "Enabled",
+        );
 
         // Fit Mode submenu
         if let Ok(fit_menu) = CreatePopupMenu() {
@@ -258,7 +263,12 @@ pub fn show_context_menu(
                 } else {
                     MF_STRING | MF_UNCHECKED
                 };
-                append_string(fit_menu, flag, TrayCommand::SetFit(mode).to_id(), mode.label());
+                append_string(
+                    fit_menu,
+                    flag,
+                    TrayCommand::SetFit(mode).to_id(),
+                    mode.label(),
+                );
             }
             append_submenu(menu, fit_menu, "Fit Mode");
         }
