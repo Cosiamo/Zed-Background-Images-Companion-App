@@ -2,6 +2,7 @@
 
 mod backdrop_window;
 mod config;
+mod diagnostics;
 mod file_dialog;
 mod renderer;
 mod tracker;
@@ -15,7 +16,7 @@ use std::cell::RefCell;
 use std::path::PathBuf;
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{
-    CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, HWND, LPARAM, LRESULT, WPARAM,
+    CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, HWND, LPARAM, LRESULT, POINT, WPARAM,
 };
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -24,16 +25,19 @@ use windows::Win32::UI::Accessibility::HWINEVENTHOOK;
 use windows::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
+use windows::Win32::UI::Shell::{NINF_KEY, NIN_SELECT};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, KillTimer,
     PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SetTimer, TranslateMessage,
-    CHILDID_SELF, MSG, OBJID_WINDOW, WINDOW_EX_STYLE, WM_COMMAND, WM_DESTROY, WM_LBUTTONDBLCLK,
-    WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW, WS_OVERLAPPED,
+    CHILDID_SELF, MSG, OBJID_WINDOW, WINDOW_EX_STYLE, WM_COMMAND, WM_CONTEXTMENU, WM_DESTROY,
+    WM_LBUTTONDBLCLK, WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW, WS_OVERLAPPED,
 };
 
 const CONTROLLER_CLASS_NAME: PCWSTR = w!("ZedBackdropControllerWindow");
+const NIN_KEYSELECT: u32 = NIN_SELECT | NINF_KEY;
 const TIMER_IDLE_ID: usize = 1;
 const TIMER_IDLE_ACTIVE_MS: u32 = 250;
+const TIMER_IDLE_TRAY_RETRY_MS: u32 = 1000;
 const TIMER_IDLE_EMPTY_MS: u32 = 1500;
 const TIMER_DRAG_ID: usize = 2;
 const TIMER_DRAG_MS: u32 = 8; // ~120 Hz tight sync during active drag/resize only
@@ -67,17 +71,17 @@ impl AppState {
                 match PreparedImage::load_and_prepare(path, cfg.blur_radius, self.image_generation)
                 {
                     Ok(img) => {
-                        eprintln!(
-                            "[zed-backdrop] prepared image: {} ({}x{}, blur={}px)",
+                        diagnostics::log_info(&format!(
+                            "prepared image: {} ({}x{}, blur={}px)",
                             path.display(),
                             img.width,
                             img.height,
                             cfg.blur_radius
-                        );
+                        ));
                         Some(img)
                     }
                     Err(err) => {
-                        eprintln!("[zed-backdrop] {err}");
+                        diagnostics::log_error(&err);
                         None
                     }
                 }
@@ -88,7 +92,7 @@ impl AppState {
 
     fn save_config(&self) {
         if let Err(err) = self.config.save_file(&self.config_path) {
-            eprintln!("[zed-backdrop] {err}");
+            diagnostics::log_error(&err);
         }
     }
 
@@ -122,9 +126,24 @@ impl AppState {
         }
     }
 
+    fn ensure_tray_attached(&mut self) {
+        let needs_attach = self.tray.as_ref().map(|t| !t.is_added()).unwrap_or(false);
+        if needs_attach {
+            let tip = self.tooltip_text();
+            if let Some(tray) = self.tray.as_mut() {
+                if tray.try_add(&tip) {
+                    diagnostics::log_info("attached system tray icon");
+                }
+            }
+        }
+    }
+
     fn update_idle_timer(&mut self) {
+        let tray_pending = self.tray.as_ref().map(|t| !t.is_added()).unwrap_or(false);
         let desired_ms = if self.effective_config().enabled && self.tracker.tracked_count() > 0 {
             TIMER_IDLE_ACTIVE_MS
+        } else if tray_pending {
+            TIMER_IDLE_TRAY_RETRY_MS
         } else {
             TIMER_IDLE_EMPTY_MS
         };
@@ -221,12 +240,20 @@ impl AppState {
                     }
                     self.refresh_tray_tooltip();
                     self.update_idle_timer();
-                    eprintln!(
-                        "[zed-backdrop] reloaded config from {}",
+                    diagnostics::log_info(&format!(
+                        "reloaded config from {}",
                         self.config_path.display()
+                    ));
+                }
+                Err(err) => {
+                    diagnostics::log_error(&err);
+                    diagnostics::show_warning_dialog(
+                        "Zed Backdrop — Config Reload Failed",
+                        &format!(
+                            "Could not reload configuration:\n\n{err}\n\nKeeping the previous active settings."
+                        ),
                     );
                 }
-                Err(err) => eprintln!("[zed-backdrop] {err}"),
             },
             TrayCommand::Exit => unsafe {
                 let _ = DestroyWindow(self.controller_hwnd);
@@ -261,7 +288,14 @@ fn acquire_single_instance_guard() -> Option<SingleInstanceGuard> {
 
 fn main() {
     if let Err(err) = run() {
-        eprintln!("[zed-backdrop] fatal error: {err}");
+        diagnostics::log_error(&format!("fatal error: {err}"));
+        diagnostics::show_error_dialog(
+            "Zed Backdrop — Startup Error",
+            &format!(
+                "Zed Backdrop encountered a fatal error and had to exit:\n\n{err}\n\nLog file: {}",
+                diagnostics::default_log_path().display()
+            ),
+        );
         std::process::exit(1);
     }
 }
@@ -283,7 +317,7 @@ fn run() -> Result<(), String> {
         match acquire_single_instance_guard() {
             Some(guard) => Some(guard),
             None => {
-                eprintln!("[zed-backdrop] another instance is already running.");
+                diagnostics::log_info("another instance is already running.");
                 return Ok(());
             }
         }
@@ -318,14 +352,29 @@ fn run_message_loop(cli: CliOptions) -> Result<(), String> {
         .clone()
         .unwrap_or_else(AppConfig::default_config_path);
 
-    let file_config = AppConfig::load_or_create(&config_path)?;
+    let file_config = match AppConfig::load_or_create(&config_path) {
+        Ok(cfg) => cfg,
+        Err(err) => {
+            diagnostics::log_error(&format!(
+                "config load failed ({err}); falling back to defaults without overwriting {}",
+                config_path.display()
+            ));
+            diagnostics::show_warning_dialog(
+                "Zed Backdrop — Configuration Error",
+                &format!(
+                    "Could not load configuration:\n\n{err}\n\nUsing default settings for this session without overwriting your config file."
+                ),
+            );
+            AppConfig::default()
+        }
+    };
     let config = LayeredConfig::new(file_config, cli);
 
-    eprintln!("[zed-backdrop] config: {}", config_path.display());
-    eprintln!(
-        "[zed-backdrop] target processes: {:?}",
+    diagnostics::log_info(&format!("config: {}", config_path.display()));
+    diagnostics::log_info(&format!(
+        "target processes: {:?}",
         config.effective().target_processes
-    );
+    ));
 
     let controller_hwnd = create_controller_window()?;
     let taskbar_created_msg = unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) };
@@ -346,7 +395,21 @@ fn run_message_loop(cli: CliOptions) -> Result<(), String> {
     state.load_configured_image();
 
     let tooltip = state.tooltip_text();
-    state.tray = Some(TrayIcon::create(controller_hwnd, &tooltip)?);
+    match TrayIcon::new(controller_hwnd) {
+        Ok(mut tray) => {
+            if !tray.try_add(&tooltip) {
+                diagnostics::log_error(
+                    "Shell_NotifyIconW(NIM_ADD) failed at startup; will retry when taskbar is ready",
+                );
+            }
+            state.tray = Some(tray);
+        }
+        Err(err) => {
+            diagnostics::log_error(&format!(
+                "could not initialize tray icon handle ({err}); continuing without tray icon"
+            ));
+        }
+    }
     state.tracker.install_hooks(win_event_proc)?;
     state
         .tracker
@@ -454,8 +517,12 @@ unsafe extern "system" fn controller_wnd_proc(
                 if let Some(app) = guard.as_mut() {
                     let tip = app.tooltip_text();
                     if let Some(tray) = app.tray.as_mut() {
-                        let _ = tray.add(&tip);
+                        tray.mark_detached();
+                        if tray.try_add(&tip) {
+                            diagnostics::log_info("re-attached system tray icon after TaskbarCreated");
+                        }
                     }
+                    app.update_idle_timer();
                 }
             }
         });
@@ -483,6 +550,7 @@ unsafe extern "system" fn controller_wnd_proc(
             APP.with(|cell| {
                 if let Ok(mut guard) = cell.try_borrow_mut() {
                     if let Some(app) = guard.as_mut() {
+                        app.ensure_tray_attached();
                         app.tracker
                             .on_idle_tick(app.prepared_image.as_ref(), app.config.effective());
                         if !app.tracker.is_dragging() {
@@ -495,23 +563,40 @@ unsafe extern "system" fn controller_wnd_proc(
             LRESULT(0)
         }
         WM_TRAY_ICON => {
-            let mouse_msg = (lparam.0 as u32) & 0xFFFF;
-            match mouse_msg {
-                WM_RBUTTONUP => {
-                    let snapshot = APP.with(|cell| {
-                        cell.try_borrow().ok().and_then(|g| {
-                            g.as_ref()
-                                .map(|a| (a.effective_config().clone(), a.tracker.tracked_count()))
-                        })
-                    });
-                    if let Some((cfg, count)) = snapshot {
-                        tray::show_context_menu(hwnd, &cfg, count);
-                    }
+            let tray_event = (lparam.0 as u32) & 0xFFFF;
+            let version4 = APP.with(|cell| {
+                cell.try_borrow()
+                    .ok()
+                    .and_then(|g| g.as_ref().and_then(|a| a.tray.as_ref().map(|t| t.uses_version4())))
+                    .unwrap_or(false)
+            });
+
+            let open_menu = if version4 {
+                tray_event == WM_CONTEXTMENU || tray_event == NIN_KEYSELECT
+            } else {
+                tray_event == WM_RBUTTONUP || tray_event == WM_CONTEXTMENU
+            };
+
+            if open_menu {
+                let anchor = if version4 {
+                    Some(POINT {
+                        x: (wparam.0 & 0xFFFF) as i16 as i32,
+                        y: ((wparam.0 >> 16) & 0xFFFF) as i16 as i32,
+                    })
+                } else {
+                    None
+                };
+                let snapshot = APP.with(|cell| {
+                    cell.try_borrow().ok().and_then(|g| {
+                        g.as_ref()
+                            .map(|a| (a.effective_config().clone(), a.tracker.tracked_count()))
+                    })
+                });
+                if let Some((cfg, count)) = snapshot {
+                    tray::show_context_menu(hwnd, &cfg, count, anchor);
                 }
-                WM_LBUTTONDBLCLK => {
-                    dispatch_command(TrayCommand::ChooseImage);
-                }
-                _ => {}
+            } else if tray_event == WM_LBUTTONDBLCLK {
+                dispatch_command(TrayCommand::ChooseImage);
             }
             LRESULT(0)
         }
@@ -558,7 +643,10 @@ fn dispatch_command(cmd: TrayCommand) {
                 });
             }
             Ok(None) => {}
-            Err(err) => eprintln!("[zed-backdrop] {err}"),
+            Err(err) => {
+                diagnostics::log_error(&err);
+                diagnostics::show_warning_dialog("Zed Backdrop — File Picker Error", &err);
+            }
         }
         return;
     }

@@ -116,7 +116,7 @@ impl D2dPaintState {
                 true
             }
             Err(err) => {
-                eprintln!("[zed-backdrop] CreateHwndRenderTarget failed: {err}");
+                crate::diagnostics::log_error(&format!("CreateHwndRenderTarget failed: {err}"));
                 false
             }
         }
@@ -170,7 +170,7 @@ impl D2dPaintState {
                 self.img_h = prep.height;
             }
             Err(err) => {
-                eprintln!("[zed-backdrop] Direct2D CreateBitmap failed: {err}");
+                crate::diagnostics::log_error(&format!("Direct2D CreateBitmap failed: {err}"));
                 self.bitmap = None;
                 self.bitmap_generation = 0;
             }

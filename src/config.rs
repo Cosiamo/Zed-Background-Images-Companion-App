@@ -224,10 +224,10 @@ impl AppConfig {
         if !path.exists() {
             let config = Self::default();
             if let Err(err) = config.save(path) {
-                eprintln!(
-                    "[zed-backdrop] warning: could not create default config at {}: {err}",
+                crate::diagnostics::log_error(&format!(
+                    "warning: could not create default config at {}: {err}",
                     path.display()
-                );
+                ));
             }
             return Ok(config);
         }
