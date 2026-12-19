@@ -1,3 +1,4 @@
+use crate::config::FitMode;
 use image::{ImageReader, RgbaImage};
 use std::path::Path;
 
@@ -64,13 +65,25 @@ pub struct DrawLayout {
     pub dst: RectF,
 }
 
-/// Computes centered cover source and destination rectangles for GPU `DrawBitmap`.
-pub fn compute_cover_layout(img_w: f32, img_h: f32, target_w: f32, target_h: f32) -> DrawLayout {
+/// Computes Direct2D source and destination rectangles for GPU `DrawBitmap`.
+pub fn compute_draw_layout(
+    img_w: f32,
+    img_h: f32,
+    target_w: f32,
+    target_h: f32,
+    mode: FitMode,
+) -> DrawLayout {
     let iw = img_w.max(1.0);
     let ih = img_h.max(1.0);
     let tw = target_w.max(1.0);
     let th = target_h.max(1.0);
 
+    let full_src = RectF {
+        left: 0.0,
+        top: 0.0,
+        right: iw,
+        bottom: ih,
+    };
     let full_dst = RectF {
         left: 0.0,
         top: 0.0,
@@ -78,29 +91,74 @@ pub fn compute_cover_layout(img_w: f32, img_h: f32, target_w: f32, target_h: f32
         bottom: th,
     };
 
-    let src_aspect = iw / ih;
-    let dst_aspect = tw / th;
-    let src = if src_aspect > dst_aspect {
-        let crop_w = (ih * dst_aspect).clamp(1.0, iw);
-        let x = (iw - crop_w) * 0.5;
-        RectF {
-            left: x,
-            top: 0.0,
-            right: x + crop_w,
-            bottom: ih,
+    match mode {
+        FitMode::Fill => DrawLayout {
+            src: full_src,
+            dst: full_dst,
+        },
+        FitMode::Cover => {
+            let src_aspect = iw / ih;
+            let dst_aspect = tw / th;
+            let src = if src_aspect > dst_aspect {
+                let crop_w = (ih * dst_aspect).clamp(1.0, iw);
+                let x = (iw - crop_w) * 0.5;
+                RectF {
+                    left: x,
+                    top: 0.0,
+                    right: x + crop_w,
+                    bottom: ih,
+                }
+            } else {
+                let crop_h = (iw / dst_aspect).clamp(1.0, ih);
+                let y = (ih - crop_h) * 0.5;
+                RectF {
+                    left: 0.0,
+                    top: y,
+                    right: iw,
+                    bottom: y + crop_h,
+                }
+            };
+            DrawLayout { src, dst: full_dst }
         }
-    } else {
-        let crop_h = (iw / dst_aspect).clamp(1.0, ih);
-        let y = (ih - crop_h) * 0.5;
-        RectF {
-            left: 0.0,
-            top: y,
-            right: iw,
-            bottom: y + crop_h,
+        FitMode::Contain => {
+            let scale = (tw / iw).min(th / ih);
+            let draw_w = (iw * scale).clamp(1.0, tw);
+            let draw_h = (ih * scale).clamp(1.0, th);
+            let x = (tw - draw_w) * 0.5;
+            let y = (th - draw_h) * 0.5;
+            DrawLayout {
+                src: full_src,
+                dst: RectF {
+                    left: x,
+                    top: y,
+                    right: x + draw_w,
+                    bottom: y + draw_h,
+                },
+            }
         }
-    };
-
-    DrawLayout { src, dst: full_dst }
+        FitMode::Center => {
+            let copy_w = iw.min(tw);
+            let copy_h = ih.min(th);
+            let sx = (iw - copy_w) * 0.5;
+            let sy = (ih - copy_h) * 0.5;
+            let dx = (tw - copy_w) * 0.5;
+            let dy = (th - copy_h) * 0.5;
+            DrawLayout {
+                src: RectF {
+                    left: sx,
+                    top: sy,
+                    right: sx + copy_w,
+                    bottom: sy + copy_h,
+                },
+                dst: RectF {
+                    left: dx,
+                    top: dy,
+                    right: dx + copy_w,
+                    bottom: dy + copy_h,
+                },
+            }
+        }
+    }
 }
 
 /// Fast fixed-point bilinear resizer with zero large intermediate scratch allocations.
