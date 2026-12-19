@@ -1,8 +1,11 @@
+use serde::{Deserialize, Serialize};
 use std::fmt;
-use std::path::PathBuf;
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum FitMode {
     Cover,
     Contain,
@@ -100,6 +103,10 @@ impl RgbColor {
     }
 }
 
+fn default_enabled() -> bool {
+    true
+}
+
 fn default_image_opacity() -> f32 {
     0.40
 }
@@ -116,23 +123,34 @@ fn default_target_processes() -> Vec<String> {
     ]
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
+    #[serde(default = "default_enabled")]
     pub enabled: bool,
+
+    #[serde(default)]
     pub image_path: Option<PathBuf>,
+
+    #[serde(default)]
     pub fit_mode: FitMode,
+
     /// Blend strength of the background image over `background_color` (0.0 to 1.0).
+    #[serde(default = "default_image_opacity")]
     pub image_opacity: f32,
+
     /// Base fallback & dimming tint color in hex (e.g. `#1e1e2e`).
+    #[serde(default = "default_background_color")]
     pub background_color: String,
+
     /// Process executable names to attach backdrops behind (case-insensitive).
+    #[serde(default = "default_target_processes")]
     pub target_processes: Vec<String>,
 }
 
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
-            enabled: true,
+            enabled: default_enabled(),
             image_path: None,
             fit_mode: FitMode::default(),
             image_opacity: default_image_opacity(),
@@ -143,6 +161,21 @@ impl Default for AppConfig {
 }
 
 impl AppConfig {
+    pub fn sanitize(&mut self) {
+        if !self.image_opacity.is_finite() {
+            self.image_opacity = default_image_opacity();
+        }
+        self.image_opacity = self.image_opacity.clamp(0.0, 1.0);
+
+        if RgbColor::parse_hex(&self.background_color).is_none() {
+            self.background_color = default_background_color();
+        }
+
+        if self.target_processes.is_empty() {
+            self.target_processes = default_target_processes();
+        }
+    }
+
     pub fn background_rgb(&self) -> RgbColor {
         RgbColor::parse_hex(&self.background_color).unwrap_or(RgbColor::DEFAULT_BG)
     }
@@ -151,5 +184,48 @@ impl AppConfig {
         self.target_processes
             .iter()
             .any(|target| target.eq_ignore_ascii_case(exe_basename))
+    }
+
+    pub fn default_config_path() -> PathBuf {
+        if let Ok(appdata) = std::env::var("APPDATA") {
+            return PathBuf::from(appdata)
+                .join("zed-backdrop")
+                .join("config.json");
+        }
+        PathBuf::from("zed-backdrop.json")
+    }
+
+    pub fn load_or_create(path: &Path) -> Result<Self, String> {
+        if !path.exists() {
+            let config = Self::default();
+            if let Err(err) = config.save(path) {
+                eprintln!(
+                    "[zed-backdrop] warning: could not create default config at {}: {err}",
+                    path.display()
+                );
+            }
+            return Ok(config);
+        }
+
+        let raw = fs::read_to_string(path)
+            .map_err(|e| format!("failed to read config {}: {e}", path.display()))?;
+        let mut config: Self = serde_json::from_str(&raw)
+            .map_err(|e| format!("failed to parse config {}: {e}", path.display()))?;
+        config.sanitize();
+        Ok(config)
+    }
+
+    pub fn save(&self, path: &Path) -> Result<(), String> {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent).map_err(|e| {
+                    format!("failed to create config directory {}: {e}", parent.display())
+                })?;
+            }
+        }
+        let json = serde_json::to_string_pretty(self)
+            .map_err(|e| format!("failed to serialize config: {e}"))?;
+        fs::write(path, json)
+            .map_err(|e| format!("failed to write config {}: {e}", path.display()))
     }
 }
