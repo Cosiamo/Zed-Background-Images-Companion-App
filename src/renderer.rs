@@ -338,3 +338,112 @@ fn box_blur_vertical(src: &[u8], dst: &mut [u8], w: usize, h: usize, r: usize) {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cover_layout_crops_centered_aspect() {
+        let layout = compute_draw_layout(200.0, 100.0, 100.0, 100.0, FitMode::Cover);
+        assert_eq!(
+            layout.src,
+            RectF {
+                left: 50.0,
+                top: 0.0,
+                right: 150.0,
+                bottom: 100.0
+            }
+        );
+        assert_eq!(
+            layout.dst,
+            RectF {
+                left: 0.0,
+                top: 0.0,
+                right: 100.0,
+                bottom: 100.0
+            }
+        );
+    }
+
+    #[test]
+    fn contain_layout_centers_letterboxed_dest() {
+        let layout = compute_draw_layout(200.0, 100.0, 100.0, 100.0, FitMode::Contain);
+        assert_eq!(
+            layout.dst,
+            RectF {
+                left: 0.0,
+                top: 25.0,
+                right: 100.0,
+                bottom: 75.0
+            }
+        );
+    }
+
+    #[test]
+    fn center_layout_clips_or_pads_1_to_1() {
+        let layout = compute_draw_layout(300.0, 100.0, 200.0, 200.0, FitMode::Center);
+        assert_eq!(
+            layout.src,
+            RectF {
+                left: 50.0,
+                top: 0.0,
+                right: 250.0,
+                bottom: 100.0
+            }
+        );
+        assert_eq!(
+            layout.dst,
+            RectF {
+                left: 0.0,
+                top: 50.0,
+                right: 200.0,
+                bottom: 150.0
+            }
+        );
+    }
+
+    #[test]
+    fn fast_bilinear_preserves_solid_color() {
+        let src = RgbaImage::from_pixel(16, 10, image::Rgba([30, 120, 210, 255]));
+        let resized = fast_bilinear_resize(&src, 7, 5);
+        assert_eq!(resized.width(), 7);
+        assert_eq!(resized.height(), 5);
+        assert_eq!(resized.get_pixel(3, 2).0, [30, 120, 210, 255]);
+    }
+
+    #[test]
+    fn premultiplied_bgra_swaps_channels_and_premultiplies_alpha() {
+        let mut img = RgbaImage::new(2, 1);
+        img.put_pixel(0, 0, image::Rgba([200, 100, 50, 255]));
+        img.put_pixel(1, 0, image::Rgba([200, 100, 50, 128]));
+
+        let pbgra = rgba_to_premultiplied_bgra(&img);
+        assert_eq!(&pbgra[0..4], &[50, 100, 200, 255]);
+        assert!((pbgra[4] as i32 - 25).abs() <= 1);
+        assert!((pbgra[5] as i32 - 50).abs() <= 1);
+        assert!((pbgra[6] as i32 - 100).abs() <= 1);
+        assert_eq!(pbgra[7], 128);
+    }
+
+    #[test]
+    fn blur_preserves_uniform_and_smooths_edge() {
+        let mut uniform = RgbaImage::from_pixel(16, 16, image::Rgba([40, 120, 200, 255]));
+        box_blur_3pass(&mut uniform, 3);
+        assert_eq!(uniform.get_pixel(8, 8).0, [40, 120, 200, 255]);
+
+        let mut split = RgbaImage::new(20, 10);
+        for y in 0..10 {
+            for x in 0..20 {
+                let v = if x < 10 { 0 } else { 255 };
+                split.put_pixel(x, y, image::Rgba([v, v, v, 255]));
+            }
+        }
+        box_blur_3pass(&mut split, 3);
+        let mid = split.get_pixel(10, 5).0[0];
+        assert!(
+            mid > 60 && mid < 200,
+            "expected smoothed boundary, got {mid}"
+        );
+    }
+}
