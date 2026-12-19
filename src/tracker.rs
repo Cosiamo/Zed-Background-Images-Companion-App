@@ -235,6 +235,17 @@ impl WindowTracker {
         }
     }
 
+    pub fn rerender_all(&mut self, image: Option<&PreparedImage>, config: &AppConfig) {
+        if !config.enabled {
+            self.hide_all();
+            return;
+        }
+        for backdrop in self.backdrops.values_mut() {
+            backdrop.force_rerender(image);
+        }
+        self.scan_all_windows(image, config);
+    }
+
     pub fn hide_all(&mut self) {
         self.active_drag_hwnd = None;
         for backdrop in self.backdrops.values_mut() {

@@ -1,5 +1,6 @@
 mod backdrop_window;
 mod config;
+mod file_dialog;
 mod renderer;
 mod tracker;
 
@@ -7,6 +8,7 @@ use crate::config::AppConfig;
 use crate::renderer::PreparedImage;
 use crate::tracker::WindowTracker;
 use std::cell::RefCell;
+use std::path::PathBuf;
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
@@ -15,7 +17,7 @@ use windows::Win32::UI::Accessibility::HWINEVENTHOOK;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, KillTimer, PostQuitMessage,
     RegisterClassExW, SetTimer, TranslateMessage, CHILDID_SELF, MSG, OBJID_WINDOW, WINDOW_EX_STYLE,
-    WM_DESTROY, WM_TIMER, WNDCLASSEXW, WS_OVERLAPPED,
+    WM_APP, WM_DESTROY, WM_TIMER, WNDCLASSEXW, WS_OVERLAPPED,
 };
 
 const CONTROLLER_CLASS_NAME: PCWSTR = w!("ZedBackdropControllerWindow");
@@ -23,6 +25,8 @@ const TIMER_IDLE_ID: usize = 1;
 const TIMER_IDLE_MS: u32 = 250;
 const TIMER_DRAG_ID: usize = 2;
 const TIMER_DRAG_MS: u32 = 8; // ~120 Hz tight sync during active drag/resize only
+const WM_CHOOSE_IMAGE: u32 = WM_APP + 2;
+const WM_CLEAR_IMAGE: u32 = WM_APP + 3;
 
 thread_local! {
     static APP: RefCell<Option<AppState>> = const { RefCell::new(None) };
@@ -67,6 +71,22 @@ impl AppState {
                 let _ = KillTimer(self.controller_hwnd, TIMER_DRAG_ID);
             }
         }
+    }
+
+    fn apply_image_path(&mut self, path: PathBuf) {
+        self.config.image_path = Some(path);
+        self.config.enabled = true;
+        self.load_configured_image();
+        self.tracker
+            .rerender_all(self.prepared_image.as_ref(), &self.config);
+    }
+
+    fn clear_image(&mut self) {
+        self.config.image_path = None;
+        self.prepared_image = None;
+        self.image_generation = self.image_generation.wrapping_add(1).max(1);
+        self.tracker
+            .rerender_all(self.prepared_image.as_ref(), &self.config);
     }
 }
 
@@ -229,6 +249,20 @@ unsafe extern "system" fn controller_wnd_proc(
             });
             LRESULT(0)
         }
+        WM_CHOOSE_IMAGE => {
+            choose_image_via_dialog();
+            LRESULT(0)
+        }
+        WM_CLEAR_IMAGE => {
+            APP.with(|cell| {
+                if let Ok(mut guard) = cell.try_borrow_mut() {
+                    if let Some(app) = guard.as_mut() {
+                        app.clear_image();
+                    }
+                }
+            });
+            LRESULT(0)
+        }
         WM_DESTROY => {
             let _ = KillTimer(hwnd, TIMER_IDLE_ID);
             let _ = KillTimer(hwnd, TIMER_DRAG_ID);
@@ -236,5 +270,29 @@ unsafe extern "system" fn controller_wnd_proc(
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+/// Opens the native image picker without holding `APP` borrowed across the modal dialog.
+fn choose_image_via_dialog() {
+    let owner = APP.with(|cell| {
+        cell.try_borrow()
+            .ok()
+            .and_then(|g| g.as_ref().map(|a| a.controller_hwnd))
+            .unwrap_or_default()
+    });
+
+    match file_dialog::pick_image_file(owner) {
+        Ok(Some(path)) => {
+            APP.with(|cell| {
+                if let Ok(mut guard) = cell.try_borrow_mut() {
+                    if let Some(app) = guard.as_mut() {
+                        app.apply_image_path(path);
+                    }
+                }
+            });
+        }
+        Ok(None) => {}
+        Err(err) => eprintln!("[zed-backdrop] {err}"),
     }
 }
