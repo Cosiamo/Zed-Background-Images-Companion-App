@@ -13,7 +13,9 @@ use crate::renderer::PreparedImage;
 use crate::tracker::WindowTracker;
 use crate::tray::{TrayCommand, TrayIcon, WM_TRAY_ICON};
 use std::cell::{Cell, RefCell};
+use std::ffi::c_void;
 use std::path::PathBuf;
+use std::sync::mpsc::{self, Receiver, Sender};
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{
     CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, HWND, LPARAM, LRESULT, POINT, WPARAM,
@@ -29,12 +31,13 @@ use windows::Win32::UI::Shell::{NINF_KEY, NIN_SELECT};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, KillTimer,
     PostMessageW, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SetTimer,
-    TranslateMessage, CHILDID_SELF, MSG, OBJID_WINDOW, WINDOW_EX_STYLE, WM_CLOSE, WM_COMMAND,
-    WM_CONTEXTMENU, WM_DESTROY, WM_LBUTTONDBLCLK, WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW,
+    TranslateMessage, CHILDID_SELF, MSG, OBJID_WINDOW, WINDOW_EX_STYLE, WM_APP, WM_CLOSE,
+    WM_COMMAND, WM_CONTEXTMENU, WM_DESTROY, WM_LBUTTONDBLCLK, WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW,
     WS_OVERLAPPED,
 };
 
 const CONTROLLER_CLASS_NAME: PCWSTR = w!("ZedBackdropControllerWindow");
+const WM_IMAGE_DECODED: u32 = WM_APP + 2;
 const NIN_KEYSELECT: u32 = NIN_SELECT | NINF_KEY;
 const TIMER_IDLE_ID: usize = 1;
 const TIMER_IDLE_ACTIVE_MS: u32 = 250;
@@ -69,12 +72,32 @@ impl Drop for DialogOpenGuard {
     }
 }
 
+enum DecodeIntent {
+    /// User picked a new image via the file dialog; only commit and save if decoding succeeds.
+    PickNewImage(PathBuf),
+    /// Decoding the currently configured image (startup, blur change, or Reload Config).
+    ReloadConfigured {
+        path: PathBuf,
+        blur_radius: u32,
+        notify_on_error: bool,
+    },
+}
+
+struct DecodeCompletion {
+    request_id: u64,
+    intent: DecodeIntent,
+    result: Result<PreparedImage, String>,
+}
+
 struct AppState {
     controller_hwnd: HWND,
     config_path: PathBuf,
     config: LayeredConfig,
     prepared_image: Option<PreparedImage>,
     image_generation: u64,
+    decode_request_id: u64,
+    decode_tx: Sender<DecodeCompletion>,
+    decode_rx: Receiver<DecodeCompletion>,
     tracker: WindowTracker,
     tray: Option<TrayIcon>,
     taskbar_created_msg: u32,
@@ -86,31 +109,142 @@ impl AppState {
         self.config.effective()
     }
 
-    fn load_configured_image(&mut self) {
+    fn spawn_image_decode(&mut self, path: PathBuf, blur_radius: u32, intent: DecodeIntent) {
+        self.decode_request_id = self.decode_request_id.wrapping_add(1).max(1);
         self.image_generation = self.image_generation.wrapping_add(1).max(1);
-        let cfg = self.config.effective();
-        self.prepared_image = match &cfg.image_path {
+        let request_id = self.decode_request_id;
+        let generation = self.image_generation;
+        let tx = self.decode_tx.clone();
+        let hwnd_raw = self.controller_hwnd.0 as usize;
+
+        std::thread::spawn(move || {
+            let result = PreparedImage::load_and_prepare(&path, blur_radius, generation);
+            let _ = tx.send(DecodeCompletion {
+                request_id,
+                intent,
+                result,
+            });
+            unsafe {
+                let _ = PostMessageW(
+                    HWND(hwnd_raw as *mut c_void),
+                    WM_IMAGE_DECODED,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            }
+        });
+    }
+
+    fn request_configured_image(&mut self, notify_on_error: bool) {
+        let cfg = self.effective_config();
+        match cfg.image_path.clone() {
             Some(path) => {
-                match PreparedImage::load_and_prepare(path, cfg.blur_radius, self.image_generation)
-                {
-                    Ok(img) => {
-                        diagnostics::log_info(&format!(
-                            "prepared image: {} ({}x{}, blur={}px)",
-                            path.display(),
-                            img.width,
-                            img.height,
-                            cfg.blur_radius
-                        ));
-                        Some(img)
-                    }
-                    Err(err) => {
-                        diagnostics::log_error(&err);
-                        None
-                    }
+                let blur_radius = cfg.blur_radius;
+                self.spawn_image_decode(
+                    path.clone(),
+                    blur_radius,
+                    DecodeIntent::ReloadConfigured {
+                        path,
+                        blur_radius,
+                        notify_on_error,
+                    },
+                );
+            }
+            None => {
+                self.decode_request_id = self.decode_request_id.wrapping_add(1).max(1);
+                self.image_generation = self.image_generation.wrapping_add(1).max(1);
+                self.prepared_image = None;
+            }
+        }
+    }
+
+    fn handle_decode_completion(
+        &mut self,
+        completion: DecodeCompletion,
+    ) -> Option<(String, String)> {
+        if completion.request_id != self.decode_request_id {
+            return None;
+        }
+
+        match (completion.intent, completion.result) {
+            (DecodeIntent::PickNewImage(path), Ok(img)) => {
+                let blur = self.effective_config().blur_radius;
+                diagnostics::log_info(&format!(
+                    "prepared image: {} ({}x{}, blur={}px)",
+                    path.display(),
+                    img.width,
+                    img.height,
+                    blur
+                ));
+                self.config.set_image_path(Some(path));
+                self.config.set_enabled(true);
+                self.prepared_image = Some(img);
+                self.save_config();
+                let cfg = self.effective_config().clone();
+                self.tracker.rerender_all(self.prepared_image.as_ref(), &cfg);
+                self.refresh_tray_tooltip();
+                self.update_idle_timer();
+                None
+            }
+            (DecodeIntent::PickNewImage(path), Err(err)) => {
+                diagnostics::log_error(&err);
+                Some((
+                    "Zed Backdrop — Image Load Failed".to_string(),
+                    format!(
+                        "Could not load image:\n{}\n\n{err}\n\nKeeping your previous background.",
+                        path.display()
+                    ),
+                ))
+            }
+            (
+                DecodeIntent::ReloadConfigured {
+                    path, blur_radius, ..
+                },
+                Ok(img),
+            ) => {
+                diagnostics::log_info(&format!(
+                    "prepared image: {} ({}x{}, blur={}px)",
+                    path.display(),
+                    img.width,
+                    img.height,
+                    blur_radius
+                ));
+                self.prepared_image = Some(img);
+                let cfg = self.effective_config().clone();
+                if cfg.enabled {
+                    self.tracker.rerender_all(self.prepared_image.as_ref(), &cfg);
+                }
+                self.refresh_tray_tooltip();
+                None
+            }
+            (
+                DecodeIntent::ReloadConfigured {
+                    path,
+                    notify_on_error,
+                    ..
+                },
+                Err(err),
+            ) => {
+                diagnostics::log_error(&err);
+                self.prepared_image = None;
+                let cfg = self.effective_config().clone();
+                if cfg.enabled {
+                    self.tracker.rerender_all(None, &cfg);
+                }
+                self.refresh_tray_tooltip();
+                if notify_on_error {
+                    Some((
+                        "Zed Backdrop — Image Load Failed".to_string(),
+                        format!(
+                            "Could not load configured image:\n{}\n\n{err}\n\nFalling back to solid background color.",
+                            path.display()
+                        ),
+                    ))
+                } else {
+                    None
                 }
             }
-            None => None,
-        };
+        }
     }
 
     fn save_config(&self) {
@@ -179,22 +313,18 @@ impl AppState {
     }
 
     fn apply_image_path(&mut self, path: PathBuf) {
-        self.config.set_image_path(Some(path));
-        self.config.set_enabled(true);
-        self.load_configured_image();
-        self.save_config();
-        let cfg = self.effective_config().clone();
-        self.tracker.rerender_all(self.prepared_image.as_ref(), &cfg);
-        self.refresh_tray_tooltip();
+        let blur = self.effective_config().blur_radius;
+        self.spawn_image_decode(path.clone(), blur, DecodeIntent::PickNewImage(path));
     }
 
-    fn handle_command(&mut self, cmd: TrayCommand) {
+    fn handle_command(&mut self, cmd: TrayCommand) -> Option<(String, String)> {
         match cmd {
             TrayCommand::ChooseImage => {
                 // Handled in `dispatch_command` so APP is not borrowed across the modal dialog.
             }
             TrayCommand::ClearImage => {
                 self.config.set_image_path(None);
+                self.decode_request_id = self.decode_request_id.wrapping_add(1).max(1);
                 self.prepared_image = None;
                 self.image_generation = self.image_generation.wrapping_add(1).max(1);
                 self.save_config();
@@ -232,10 +362,8 @@ impl AppState {
             }
             TrayCommand::SetBlur(radius) => {
                 self.config.set_blur_radius(radius);
-                self.load_configured_image();
                 self.save_config();
-                let cfg = self.effective_config().clone();
-                self.tracker.rerender_all(self.prepared_image.as_ref(), &cfg);
+                self.request_configured_image(false);
             }
             TrayCommand::OpenConfig => {
                 if !self.config_path.exists() {
@@ -253,7 +381,7 @@ impl AppState {
                     let blur_changed = cfg.blur_radius != prev_blur;
                     self.tracker.clear_pid_cache();
                     if image_changed || blur_changed {
-                        self.load_configured_image();
+                        self.request_configured_image(true);
                     }
                     if cfg.enabled {
                         self.tracker.rerender_all(self.prepared_image.as_ref(), &cfg);
@@ -270,12 +398,12 @@ impl AppState {
                 }
                 Err(err) => {
                     diagnostics::log_error(&err);
-                    diagnostics::show_warning_dialog(
-                        "Zed Backdrop — Config Reload Failed",
-                        &format!(
+                    return Some((
+                        "Zed Backdrop — Config Reload Failed".to_string(),
+                        format!(
                             "Could not reload configuration:\n\n{err}\n\nKeeping the previous active settings."
                         ),
-                    );
+                    ));
                 }
             },
             TrayCommand::Exit => unsafe {
@@ -284,6 +412,7 @@ impl AppState {
                 let _ = PostMessageW(self.controller_hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
             },
         }
+        None
     }
 }
 
@@ -405,19 +534,23 @@ fn run_message_loop(cli: CliOptions) -> Result<(), String> {
     let taskbar_created_msg = unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) };
     let tracker = WindowTracker::new()?;
 
+    let (decode_tx, decode_rx) = mpsc::channel();
     let mut state = AppState {
         controller_hwnd,
         config_path,
         config,
         prepared_image: None,
         image_generation: 0,
+        decode_request_id: 0,
+        decode_tx,
+        decode_rx,
         tracker,
         tray: None,
         taskbar_created_msg,
         idle_timer_ms: 0,
     };
 
-    state.load_configured_image();
+    state.request_configured_image(false);
 
     let tooltip = state.tooltip_text();
     match TrayIcon::new(controller_hwnd) {
@@ -626,6 +759,27 @@ unsafe extern "system" fn controller_wnd_proc(
             }
             LRESULT(0)
         }
+        WM_IMAGE_DECODED => {
+            let warnings = APP.with(|cell| {
+                let mut pending_warnings = Vec::new();
+                if let Ok(mut guard) = cell.try_borrow_mut() {
+                    if let Some(app) = guard.as_mut() {
+                        let completions: Vec<DecodeCompletion> =
+                            app.decode_rx.try_iter().collect();
+                        for completion in completions {
+                            if let Some(warning) = app.handle_decode_completion(completion) {
+                                pending_warnings.push(warning);
+                            }
+                        }
+                    }
+                }
+                pending_warnings
+            });
+            for (title, body) in warnings {
+                diagnostics::show_warning_dialog(&title, &body);
+            }
+            LRESULT(0)
+        }
         WM_COMMAND => {
             let cmd_id = wparam.0 & 0xFFFF;
             if let Some(cmd) = TrayCommand::from_id(cmd_id) {
@@ -690,11 +844,12 @@ fn dispatch_command(cmd: TrayCommand) {
         return;
     }
 
-    APP.with(|cell| {
-        if let Ok(mut guard) = cell.try_borrow_mut() {
-            if let Some(app) = guard.as_mut() {
-                app.handle_command(cmd);
-            }
-        }
+    let warning = APP.with(|cell| {
+        cell.try_borrow_mut()
+            .ok()
+            .and_then(|mut guard| guard.as_mut().and_then(|app| app.handle_command(cmd)))
     });
+    if let Some((title, body)) = warning {
+        diagnostics::show_warning_dialog(&title, &body);
+    }
 }
