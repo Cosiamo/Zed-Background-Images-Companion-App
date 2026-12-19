@@ -241,7 +241,7 @@ impl WindowTracker {
             return;
         }
         for backdrop in self.backdrops.values_mut() {
-            backdrop.force_rerender(image);
+            backdrop.force_rerender(image, config);
         }
         self.scan_all_windows(image, config);
     }
@@ -383,7 +383,7 @@ impl WindowTracker {
         let maximized = unsafe { IsZoomed(target_hwnd).as_bool() };
 
         if !self.backdrops.contains_key(&key) {
-            match BackdropWindow::create(self.d2d_factory.clone()) {
+            match BackdropWindow::create(self.d2d_factory.clone(), config) {
                 Ok(win) => {
                     self.backdrops.insert(key, win);
                     let mut pid = 0u32;
@@ -437,6 +437,7 @@ impl WindowTracker {
                 topmost,
                 verify_actual_rect || maximized,
                 image,
+                config,
             );
         }
     }
