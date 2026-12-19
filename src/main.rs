@@ -33,7 +33,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 const CONTROLLER_CLASS_NAME: PCWSTR = w!("ZedBackdropControllerWindow");
 const TIMER_IDLE_ID: usize = 1;
-const TIMER_IDLE_MS: u32 = 250;
+const TIMER_IDLE_ACTIVE_MS: u32 = 250;
+const TIMER_IDLE_EMPTY_MS: u32 = 1500;
 const TIMER_DRAG_ID: usize = 2;
 const TIMER_DRAG_MS: u32 = 8; // ~120 Hz tight sync during active drag/resize only
 
@@ -50,6 +51,7 @@ struct AppState {
     tracker: WindowTracker,
     tray: Option<TrayIcon>,
     taskbar_created_msg: u32,
+    idle_timer_ms: u32,
 }
 
 impl AppState {
@@ -118,6 +120,20 @@ impl AppState {
         }
     }
 
+    fn update_idle_timer(&mut self) {
+        let desired_ms = if self.config.enabled && self.tracker.tracked_count() > 0 {
+            TIMER_IDLE_ACTIVE_MS
+        } else {
+            TIMER_IDLE_EMPTY_MS
+        };
+        if self.idle_timer_ms != desired_ms {
+            self.idle_timer_ms = desired_ms;
+            unsafe {
+                SetTimer(self.controller_hwnd, TIMER_IDLE_ID, desired_ms, None);
+            }
+        }
+    }
+
     fn apply_image_path(&mut self, path: PathBuf) {
         self.config.image_path = Some(path);
         self.config.enabled = true;
@@ -153,6 +169,7 @@ impl AppState {
                     self.tracker.hide_all();
                 }
                 self.refresh_tray_tooltip();
+                self.update_idle_timer();
             }
             TrayCommand::SetFit(mode) => {
                 self.config.fit_mode = mode;
@@ -198,6 +215,7 @@ impl AppState {
                         self.tracker.hide_all();
                     }
                     self.refresh_tray_tooltip();
+                    self.update_idle_timer();
                     eprintln!(
                         "[zed-backdrop] reloaded config from {}",
                         self.config_path.display()
@@ -317,6 +335,7 @@ fn run_message_loop(cli: CliOptions) -> Result<(), String> {
         tracker,
         tray: None,
         taskbar_created_msg,
+        idle_timer_ms: 0,
     };
 
     state.load_configured_image();
@@ -327,14 +346,11 @@ fn run_message_loop(cli: CliOptions) -> Result<(), String> {
     state
         .tracker
         .scan_all_windows(state.prepared_image.as_ref(), &state.config);
+    state.update_idle_timer();
 
     APP.with(|cell| {
         *cell.borrow_mut() = Some(state);
     });
-
-    unsafe {
-        SetTimer(controller_hwnd, TIMER_IDLE_ID, TIMER_IDLE_MS, None);
-    }
 
     let mut msg = MSG::default();
     unsafe {
@@ -406,6 +422,7 @@ unsafe extern "system" fn win_event_proc(
                 ) {
                     app.set_drag_timer(drag_active);
                 }
+                app.update_idle_timer();
             }
         }
     });
@@ -445,12 +462,13 @@ unsafe extern "system" fn controller_wnd_proc(
             APP.with(|cell| {
                 if let Ok(mut guard) = cell.try_borrow_mut() {
                     if let Some(app) = guard.as_mut() {
-                        if app.tracker.is_dragging() {
-                            app.tracker
-                                .on_drag_tick(app.prepared_image.as_ref(), &app.config);
-                        } else {
+                        if !app
+                            .tracker
+                            .on_drag_tick(app.prepared_image.as_ref(), &app.config)
+                        {
                             app.set_drag_timer(false);
                         }
+                        app.update_idle_timer();
                     }
                 }
             });
@@ -462,6 +480,10 @@ unsafe extern "system" fn controller_wnd_proc(
                     if let Some(app) = guard.as_mut() {
                         app.tracker
                             .on_idle_tick(app.prepared_image.as_ref(), &app.config);
+                        if !app.tracker.is_dragging() {
+                            app.set_drag_timer(false);
+                        }
+                        app.update_idle_timer();
                     }
                 }
             });
