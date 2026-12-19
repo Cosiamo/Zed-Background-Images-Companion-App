@@ -181,7 +181,8 @@ impl AppState {
                 self.prepared_image = Some(img);
                 self.save_config();
                 let cfg = self.effective_config().clone();
-                self.tracker.rerender_all(self.prepared_image.as_ref(), &cfg);
+                self.tracker
+                    .rerender_all(self.prepared_image.as_ref(), &cfg);
                 self.refresh_tray_tooltip();
                 self.update_idle_timer();
                 None
@@ -212,7 +213,8 @@ impl AppState {
                 self.prepared_image = Some(img);
                 let cfg = self.effective_config().clone();
                 if cfg.enabled {
-                    self.tracker.rerender_all(self.prepared_image.as_ref(), &cfg);
+                    self.tracker
+                        .rerender_all(self.prepared_image.as_ref(), &cfg);
                 }
                 self.refresh_tray_tooltip();
                 None
@@ -329,7 +331,8 @@ impl AppState {
                 self.image_generation = self.image_generation.wrapping_add(1).max(1);
                 self.save_config();
                 let cfg = self.effective_config().clone();
-                self.tracker.rerender_all(self.prepared_image.as_ref(), &cfg);
+                self.tracker
+                    .rerender_all(self.prepared_image.as_ref(), &cfg);
                 self.refresh_tray_tooltip();
             }
             TrayCommand::ToggleEnabled => {
@@ -338,7 +341,8 @@ impl AppState {
                 self.save_config();
                 let cfg = self.effective_config().clone();
                 if cfg.enabled {
-                    self.tracker.rerender_all(self.prepared_image.as_ref(), &cfg);
+                    self.tracker
+                        .rerender_all(self.prepared_image.as_ref(), &cfg);
                 } else {
                     self.set_drag_timer(false);
                     self.tracker.hide_all();
@@ -351,14 +355,16 @@ impl AppState {
                 self.save_config();
                 // Pure GPU redraw — no image reload or re-upload needed.
                 let cfg = self.effective_config().clone();
-                self.tracker.rerender_all(self.prepared_image.as_ref(), &cfg);
+                self.tracker
+                    .rerender_all(self.prepared_image.as_ref(), &cfg);
             }
             TrayCommand::SetOpacityPct(pct) => {
                 self.config.set_image_opacity(pct as f32 / 100.0);
                 self.save_config();
                 // Pure GPU redraw — no image reload or re-upload needed.
                 let cfg = self.effective_config().clone();
-                self.tracker.rerender_all(self.prepared_image.as_ref(), &cfg);
+                self.tracker
+                    .rerender_all(self.prepared_image.as_ref(), &cfg);
             }
             TrayCommand::SetBlur(radius) => {
                 self.config.set_blur_radius(radius);
@@ -384,7 +390,8 @@ impl AppState {
                         self.request_configured_image(true);
                     }
                     if cfg.enabled {
-                        self.tracker.rerender_all(self.prepared_image.as_ref(), &cfg);
+                        self.tracker
+                            .rerender_all(self.prepared_image.as_ref(), &cfg);
                     } else {
                         self.set_drag_timer(false);
                         self.tracker.hide_all();
@@ -677,7 +684,9 @@ unsafe extern "system" fn controller_wnd_proc(
                     if let Some(tray) = app.tray.as_mut() {
                         tray.mark_detached();
                         if tray.try_add(&tip) {
-                            diagnostics::log_info("re-attached system tray icon after TaskbarCreated");
+                            diagnostics::log_info(
+                                "re-attached system tray icon after TaskbarCreated",
+                            );
                         }
                     }
                     app.update_idle_timer();
@@ -725,7 +734,10 @@ unsafe extern "system" fn controller_wnd_proc(
             let version4 = APP.with(|cell| {
                 cell.try_borrow()
                     .ok()
-                    .and_then(|g| g.as_ref().and_then(|a| a.tray.as_ref().map(|t| t.uses_version4())))
+                    .and_then(|g| {
+                        g.as_ref()
+                            .and_then(|a| a.tray.as_ref().map(|t| t.uses_version4()))
+                    })
                     .unwrap_or(false)
             });
 
@@ -764,8 +776,7 @@ unsafe extern "system" fn controller_wnd_proc(
                 let mut pending_warnings = Vec::new();
                 if let Ok(mut guard) = cell.try_borrow_mut() {
                     if let Some(app) = guard.as_mut() {
-                        let completions: Vec<DecodeCompletion> =
-                            app.decode_rx.try_iter().collect();
+                        let completions: Vec<DecodeCompletion> = app.decode_rx.try_iter().collect();
                         for completion in completions {
                             if let Some(warning) = app.handle_decode_completion(completion) {
                                 pending_warnings.push(warning);

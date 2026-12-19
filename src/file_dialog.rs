@@ -16,9 +16,8 @@ const HRESULT_CANCELLED: HRESULT = HRESULT(0x800704C7u32 as i32);
 /// Returns `Ok(None)` if the user cancels.
 pub fn pick_image_file(owner: HWND) -> Result<Option<PathBuf>, String> {
     unsafe {
-        let dialog: IFileOpenDialog =
-            CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)
-                .map_err(|e| format!("failed to create FileOpenDialog: {e}"))?;
+        let dialog: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)
+            .map_err(|e| format!("failed to create FileOpenDialog: {e}"))?;
 
         let options = dialog
             .GetOptions()

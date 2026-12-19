@@ -20,7 +20,11 @@ pub struct PreparedImage {
 }
 
 impl PreparedImage {
-    pub fn load_and_prepare(path: &Path, blur_radius: u32, generation: u64) -> Result<Self, String> {
+    pub fn load_and_prepare(
+        path: &Path,
+        blur_radius: u32,
+        generation: u64,
+    ) -> Result<Self, String> {
         let reader = ImageReader::open(path)
             .map_err(|e| format!("could not open image {}: {e}", path.display()))?
             .with_guessed_format()
@@ -193,7 +197,12 @@ fn downsample_antialiased(src: &RgbaImage, dst_w: u32, dst_h: u32) -> RgbaImage 
 fn rgba_to_premultiplied_bgra(img: &RgbaImage) -> Vec<u8> {
     let raw = img.as_raw();
     let mut out = vec![0u8; raw.len()];
-    for (src, dst) in raw.chunks_exact(4).zip(out.chunks_exact_mut(4)) {
+    for (src, dst) in raw
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(out.as_chunks_mut::<4>().0.iter_mut())
+    {
         let a = src[3];
         if a == 255 {
             dst[0] = src[2];
@@ -426,7 +435,7 @@ mod tests {
         let mut pbgra = rgba_to_premultiplied_bgra(&img);
         box_blur_3pass(&mut pbgra, 20, 10, 3);
 
-        for px in pbgra.chunks_exact(4) {
+        for px in pbgra.as_chunks::<4>().0 {
             assert_eq!(px[0], 0, "unexpected blue channel bleed");
             assert_eq!(px[1], 0, "unexpected green halo from transparent pixels");
             // In premultiplied space, red must equal alpha everywhere here.
