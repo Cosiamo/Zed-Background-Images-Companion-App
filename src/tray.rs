@@ -10,8 +10,8 @@ use windows::Win32::Graphics::Gdi::{
     DIB_RGB_COLORS, HBITMAP, HGDIOBJ,
 };
 use windows::Win32::UI::Shell::{
-    ShellExecuteW, Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE,
-    NIM_MODIFY, NOTIFYICONDATAW,
+    ShellExecuteW, Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIM_ADD,
+    NIM_DELETE, NIM_MODIFY, NIM_SETVERSION, NOTIFYICONDATAW, NOTIFYICON_VERSION_4,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconIndirect, CreatePopupMenu, DestroyIcon, DestroyMenu, GetCursorPos,
@@ -78,10 +78,11 @@ pub struct TrayIcon {
     icon: HICON,
     owns_icon: bool,
     added: bool,
+    version4: bool,
 }
 
 impl TrayIcon {
-    pub fn create(hwnd: HWND, tooltip: &str) -> Result<Self, String> {
+    pub fn new(hwnd: HWND) -> Result<Self, String> {
         let (icon, owns_icon) = match create_custom_tray_icon() {
             Some(custom) => (custom, true),
             None => {
@@ -91,42 +92,70 @@ impl TrayIcon {
             }
         };
 
-        let mut tray = Self {
+        Ok(Self {
             hwnd,
             icon,
             owns_icon,
             added: false,
-        };
-        tray.add(tooltip)?;
-        Ok(tray)
+            version4: false,
+        })
     }
 
-    pub fn add(&mut self, tooltip: &str) -> Result<(), String> {
-        let nid = self.build_nid(tooltip);
+    pub fn is_added(&self) -> bool {
+        self.added
+    }
+
+    pub fn uses_version4(&self) -> bool {
+        self.version4
+    }
+
+    pub fn mark_detached(&mut self) {
+        self.added = false;
+        self.version4 = false;
+    }
+
+    pub fn try_add(&mut self, tooltip: &str) -> bool {
+        let mut nid = self.build_nid(tooltip, false);
         let ok = unsafe { Shell_NotifyIconW(NIM_ADD, &nid) };
         if !ok.as_bool() {
-            return Err("Shell_NotifyIconW(NIM_ADD) failed".to_string());
+            return false;
         }
         self.added = true;
-        Ok(())
+
+        // Upgrade to NOTIFYICON_VERSION_4 so keyboard activation (Shift+F10 / Enter)
+        // delivers WM_CONTEXTMENU and NIN_KEYSELECT with icon anchor coordinates.
+        nid.Anonymous.uVersion = NOTIFYICON_VERSION_4;
+        self.version4 = unsafe { Shell_NotifyIconW(NIM_SETVERSION, &nid).as_bool() };
+        if self.version4 {
+            // Ensure standard hover tooltip remains enabled under version 4.
+            let tip_nid = self.build_nid(tooltip, true);
+            unsafe {
+                let _ = Shell_NotifyIconW(NIM_MODIFY, &tip_nid);
+            }
+        }
+        true
     }
 
     pub fn update_tooltip(&self, tooltip: &str) {
         if !self.added {
             return;
         }
-        let nid = self.build_nid(tooltip);
+        let nid = self.build_nid(tooltip, self.version4);
         unsafe {
             let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
         }
     }
 
-    fn build_nid(&self, tooltip: &str) -> NOTIFYICONDATAW {
+    fn build_nid(&self, tooltip: &str, show_tip: bool) -> NOTIFYICONDATAW {
+        let mut flags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+        if show_tip {
+            flags |= NIF_SHOWTIP;
+        }
         let mut nid = NOTIFYICONDATAW {
             cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
             hWnd: self.hwnd,
             uID: TRAY_ICON_ID,
-            uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
+            uFlags: flags,
             uCallbackMessage: WM_TRAY_ICON,
             hIcon: self.icon,
             ..Default::default()
@@ -164,7 +193,13 @@ impl Drop for TrayIcon {
     }
 }
 
-pub fn show_context_menu(hwnd: HWND, config: &AppConfig, tracked_count: usize) {
+pub fn show_context_menu(
+    hwnd: HWND,
+    config: &AppConfig,
+    tracked_count: usize,
+    anchor: Option<POINT>,
+    dialog_open: bool,
+) {
     unsafe {
         let Ok(menu) = CreatePopupMenu() else {
             return;
@@ -182,9 +217,14 @@ pub fn show_context_menu(hwnd: HWND, config: &AppConfig, tracked_count: usize) {
         append_string(menu, MF_STRING | MF_GRAYED, 0, &status_text);
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
 
+        let choose_flags = if dialog_open {
+            MF_STRING | MF_GRAYED
+        } else {
+            MF_STRING
+        };
         append_string(
             menu,
-            MF_STRING,
+            choose_flags,
             TrayCommand::ChooseImage.to_id(),
             "Choose Background Image...",
         );
@@ -208,7 +248,12 @@ pub fn show_context_menu(hwnd: HWND, config: &AppConfig, tracked_count: usize) {
         } else {
             MF_STRING | MF_UNCHECKED
         };
-        append_string(menu, enabled_flag, TrayCommand::ToggleEnabled.to_id(), "Enabled");
+        append_string(
+            menu,
+            enabled_flag,
+            TrayCommand::ToggleEnabled.to_id(),
+            "Enabled",
+        );
 
         // Fit Mode submenu
         if let Ok(fit_menu) = CreatePopupMenu() {
@@ -218,7 +263,12 @@ pub fn show_context_menu(hwnd: HWND, config: &AppConfig, tracked_count: usize) {
                 } else {
                     MF_STRING | MF_UNCHECKED
                 };
-                append_string(fit_menu, flag, TrayCommand::SetFit(mode).to_id(), mode.label());
+                append_string(
+                    fit_menu,
+                    flag,
+                    TrayCommand::SetFit(mode).to_id(),
+                    mode.label(),
+                );
             }
             append_submenu(menu, fit_menu, "Fit Mode");
         }
@@ -279,10 +329,21 @@ pub fn show_context_menu(hwnd: HWND, config: &AppConfig, tracked_count: usize) {
         );
 
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-        append_string(menu, MF_STRING, TrayCommand::Exit.to_id(), "Exit");
+        let exit_flags = if dialog_open {
+            MF_STRING | MF_GRAYED
+        } else {
+            MF_STRING
+        };
+        append_string(menu, exit_flags, TrayCommand::Exit.to_id(), "Exit");
 
-        let mut pt = POINT::default();
-        let _ = GetCursorPos(&mut pt);
+        let pt = match anchor {
+            Some(p) if p.x != 0 || p.y != 0 => p,
+            _ => {
+                let mut cursor = POINT::default();
+                let _ = GetCursorPos(&mut cursor);
+                cursor
+            }
+        };
 
         // Required by Win32 so clicking outside the popup menu dismisses it immediately.
         let _ = SetForegroundWindow(hwnd);

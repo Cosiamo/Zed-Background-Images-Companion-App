@@ -2,12 +2,13 @@ use std::ffi::c_void;
 use std::path::PathBuf;
 use windows::core::{w, HRESULT, PCWSTR};
 use windows::Win32::Foundation::HWND;
-use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_ALL};
+use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_INPROC_SERVER};
 use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
 use windows::Win32::UI::Shell::{
     FileOpenDialog, IFileOpenDialog, FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, FOS_PATHMUSTEXIST,
     SIGDN_FILESYSPATH,
 };
+use windows::Win32::UI::WindowsAndMessaging::SetForegroundWindow;
 
 const HRESULT_CANCELLED: HRESULT = HRESULT(0x800704C7u32 as i32);
 
@@ -15,7 +16,7 @@ const HRESULT_CANCELLED: HRESULT = HRESULT(0x800704C7u32 as i32);
 /// Returns `Ok(None)` if the user cancels.
 pub fn pick_image_file(owner: HWND) -> Result<Option<PathBuf>, String> {
     unsafe {
-        let dialog: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_ALL)
+        let dialog: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)
             .map_err(|e| format!("failed to create FileOpenDialog: {e}"))?;
 
         let options = dialog
@@ -39,6 +40,10 @@ pub fn pick_image_file(owner: HWND) -> Result<Option<PathBuf>, String> {
         let _ = dialog.SetFileTypes(&filters);
         let _ = dialog.SetFileTypeIndex(1);
         let _ = dialog.SetTitle(w!("Choose Zed Background Image"));
+
+        if !owner.is_invalid() {
+            let _ = SetForegroundWindow(owner);
+        }
 
         match dialog.Show(owner) {
             Ok(()) => {}
