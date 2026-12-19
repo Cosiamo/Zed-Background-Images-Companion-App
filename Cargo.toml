@@ -1,6 +1,6 @@
 [package]
 name = "zed-backdrop"
-version = "0.0.0"
+version = "0.1.4"
 edition = "2021"
 description = "Windows backdrop companion app that renders custom background images behind Zed editor windows"
 license = "MIT"
