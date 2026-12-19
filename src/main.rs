@@ -1,3 +1,4 @@
+mod backdrop_window;
 mod config;
 mod tracker;
 
@@ -9,7 +10,7 @@ fn main() {
     let mut tracker = WindowTracker::new();
     tracker.scan_all_windows(&config);
     eprintln!(
-        "[zed-backdrop] discovered {} target window(s)",
+        "[zed-backdrop] attached backdrops to {} target window(s)",
         tracker.tracked_count()
     );
 }
