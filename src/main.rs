@@ -1,12 +1,16 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 mod backdrop_window;
 mod config;
 mod file_dialog;
 mod renderer;
 mod tracker;
+mod tray;
 
 use crate::config::AppConfig;
 use crate::renderer::PreparedImage;
 use crate::tracker::WindowTracker;
+use crate::tray::{TrayCommand, TrayIcon, WM_TRAY_ICON};
 use std::cell::RefCell;
 use std::path::PathBuf;
 use windows::core::{w, PCWSTR};
@@ -15,9 +19,10 @@ use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTME
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Accessibility::HWINEVENTHOOK;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, KillTimer, PostQuitMessage,
-    RegisterClassExW, SetTimer, TranslateMessage, CHILDID_SELF, MSG, OBJID_WINDOW, WINDOW_EX_STYLE,
-    WM_APP, WM_DESTROY, WM_TIMER, WNDCLASSEXW, WS_OVERLAPPED,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, KillTimer,
+    PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SetTimer, TranslateMessage,
+    CHILDID_SELF, MSG, OBJID_WINDOW, WINDOW_EX_STYLE, WM_COMMAND, WM_DESTROY, WM_LBUTTONDBLCLK,
+    WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW, WS_OVERLAPPED,
 };
 
 const CONTROLLER_CLASS_NAME: PCWSTR = w!("ZedBackdropControllerWindow");
@@ -25,8 +30,6 @@ const TIMER_IDLE_ID: usize = 1;
 const TIMER_IDLE_MS: u32 = 250;
 const TIMER_DRAG_ID: usize = 2;
 const TIMER_DRAG_MS: u32 = 8; // ~120 Hz tight sync during active drag/resize only
-const WM_CHOOSE_IMAGE: u32 = WM_APP + 2;
-const WM_CLEAR_IMAGE: u32 = WM_APP + 3;
 
 thread_local! {
     static APP: RefCell<Option<AppState>> = const { RefCell::new(None) };
@@ -38,6 +41,8 @@ struct AppState {
     prepared_image: Option<PreparedImage>,
     image_generation: u64,
     tracker: WindowTracker,
+    tray: Option<TrayIcon>,
+    taskbar_created_msg: u32,
 }
 
 impl AppState {
@@ -63,6 +68,26 @@ impl AppState {
         };
     }
 
+    fn tooltip_text(&self) -> String {
+        if !self.config.enabled {
+            return "Zed Backdrop (Paused)".to_string();
+        }
+        let img_label = self
+            .config
+            .image_path
+            .as_ref()
+            .and_then(|p| p.file_name())
+            .and_then(|n| n.to_str())
+            .unwrap_or("Solid Color");
+        format!("Zed Backdrop — {img_label}")
+    }
+
+    fn refresh_tray_tooltip(&self) {
+        if let Some(tray) = &self.tray {
+            tray.update_tooltip(&self.tooltip_text());
+        }
+    }
+
     fn set_drag_timer(&self, active: bool) {
         unsafe {
             if active {
@@ -79,14 +104,49 @@ impl AppState {
         self.load_configured_image();
         self.tracker
             .rerender_all(self.prepared_image.as_ref(), &self.config);
+        self.refresh_tray_tooltip();
     }
 
-    fn clear_image(&mut self) {
-        self.config.image_path = None;
-        self.prepared_image = None;
-        self.image_generation = self.image_generation.wrapping_add(1).max(1);
-        self.tracker
-            .rerender_all(self.prepared_image.as_ref(), &self.config);
+    fn handle_command(&mut self, cmd: TrayCommand) {
+        match cmd {
+            TrayCommand::ChooseImage => {
+                // Handled in `dispatch_command` so APP is not borrowed across the modal dialog.
+            }
+            TrayCommand::ClearImage => {
+                self.config.image_path = None;
+                self.prepared_image = None;
+                self.image_generation = self.image_generation.wrapping_add(1).max(1);
+                self.tracker
+                    .rerender_all(self.prepared_image.as_ref(), &self.config);
+                self.refresh_tray_tooltip();
+            }
+            TrayCommand::ToggleEnabled => {
+                self.config.enabled = !self.config.enabled;
+                if self.config.enabled {
+                    self.tracker
+                        .rerender_all(self.prepared_image.as_ref(), &self.config);
+                } else {
+                    self.set_drag_timer(false);
+                    self.tracker.hide_all();
+                }
+                self.refresh_tray_tooltip();
+            }
+            TrayCommand::SetFit(mode) => {
+                self.config.fit_mode = mode;
+                // Pure GPU redraw — no image reload or re-upload needed.
+                self.tracker
+                    .rerender_all(self.prepared_image.as_ref(), &self.config);
+            }
+            TrayCommand::SetOpacityPct(pct) => {
+                self.config.image_opacity = (pct as f32 / 100.0).clamp(0.0, 1.0);
+                // Pure GPU redraw — no image reload or re-upload needed.
+                self.tracker
+                    .rerender_all(self.prepared_image.as_ref(), &self.config);
+            }
+            TrayCommand::Exit => unsafe {
+                let _ = DestroyWindow(self.controller_hwnd);
+            },
+        }
     }
 }
 
@@ -117,6 +177,7 @@ fn run() -> Result<(), String> {
 fn run_message_loop() -> Result<(), String> {
     let config = AppConfig::default();
     let controller_hwnd = create_controller_window()?;
+    let taskbar_created_msg = unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) };
     let tracker = WindowTracker::new()?;
 
     let mut state = AppState {
@@ -125,9 +186,14 @@ fn run_message_loop() -> Result<(), String> {
         prepared_image: None,
         image_generation: 0,
         tracker,
+        tray: None,
+        taskbar_created_msg,
     };
 
     state.load_configured_image();
+
+    let tooltip = state.tooltip_text();
+    state.tray = Some(TrayIcon::create(controller_hwnd, &tooltip)?);
     state.tracker.install_hooks(win_event_proc)?;
     state
         .tracker
@@ -222,6 +288,29 @@ unsafe extern "system" fn controller_wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    let is_taskbar_created = APP.with(|cell| {
+        cell.try_borrow()
+            .ok()
+            .and_then(|g| {
+                g.as_ref()
+                    .map(|a| a.taskbar_created_msg != 0 && msg == a.taskbar_created_msg)
+            })
+            .unwrap_or(false)
+    });
+    if is_taskbar_created {
+        APP.with(|cell| {
+            if let Ok(mut guard) = cell.try_borrow_mut() {
+                if let Some(app) = guard.as_mut() {
+                    let tip = app.tooltip_text();
+                    if let Some(tray) = app.tray.as_mut() {
+                        let _ = tray.add(&tip);
+                    }
+                }
+            }
+        });
+        return LRESULT(0);
+    }
+
     match msg {
         WM_TIMER if wparam.0 == TIMER_DRAG_ID => {
             APP.with(|cell| {
@@ -249,18 +338,32 @@ unsafe extern "system" fn controller_wnd_proc(
             });
             LRESULT(0)
         }
-        WM_CHOOSE_IMAGE => {
-            choose_image_via_dialog();
-            LRESULT(0)
-        }
-        WM_CLEAR_IMAGE => {
-            APP.with(|cell| {
-                if let Ok(mut guard) = cell.try_borrow_mut() {
-                    if let Some(app) = guard.as_mut() {
-                        app.clear_image();
+        WM_TRAY_ICON => {
+            let mouse_msg = (lparam.0 as u32) & 0xFFFF;
+            match mouse_msg {
+                WM_RBUTTONUP => {
+                    let snapshot = APP.with(|cell| {
+                        cell.try_borrow().ok().and_then(|g| {
+                            g.as_ref()
+                                .map(|a| (a.config.clone(), a.tracker.tracked_count()))
+                        })
+                    });
+                    if let Some((cfg, count)) = snapshot {
+                        tray::show_context_menu(hwnd, &cfg, count);
                     }
                 }
-            });
+                WM_LBUTTONDBLCLK => {
+                    dispatch_command(TrayCommand::ChooseImage);
+                }
+                _ => {}
+            }
+            LRESULT(0)
+        }
+        WM_COMMAND => {
+            let cmd_id = wparam.0 & 0xFFFF;
+            if let Some(cmd) = TrayCommand::from_id(cmd_id) {
+                dispatch_command(cmd);
+            }
             LRESULT(0)
         }
         WM_DESTROY => {
@@ -273,26 +376,37 @@ unsafe extern "system" fn controller_wnd_proc(
     }
 }
 
-/// Opens the native image picker without holding `APP` borrowed across the modal dialog.
-fn choose_image_via_dialog() {
-    let owner = APP.with(|cell| {
-        cell.try_borrow()
-            .ok()
-            .and_then(|g| g.as_ref().map(|a| a.controller_hwnd))
-            .unwrap_or_default()
-    });
+/// Dispatches tray commands without holding `APP` borrowed across modal dialogs (like IFileOpenDialog).
+fn dispatch_command(cmd: TrayCommand) {
+    if cmd == TrayCommand::ChooseImage {
+        let owner = APP.with(|cell| {
+            cell.try_borrow()
+                .ok()
+                .and_then(|g| g.as_ref().map(|a| a.controller_hwnd))
+                .unwrap_or_default()
+        });
 
-    match file_dialog::pick_image_file(owner) {
-        Ok(Some(path)) => {
-            APP.with(|cell| {
-                if let Ok(mut guard) = cell.try_borrow_mut() {
-                    if let Some(app) = guard.as_mut() {
-                        app.apply_image_path(path);
+        match file_dialog::pick_image_file(owner) {
+            Ok(Some(path)) => {
+                APP.with(|cell| {
+                    if let Ok(mut guard) = cell.try_borrow_mut() {
+                        if let Some(app) = guard.as_mut() {
+                            app.apply_image_path(path);
+                        }
                     }
-                }
-            });
+                });
+            }
+            Ok(None) => {}
+            Err(err) => eprintln!("[zed-backdrop] {err}"),
         }
-        Ok(None) => {}
-        Err(err) => eprintln!("[zed-backdrop] {err}"),
+        return;
     }
+
+    APP.with(|cell| {
+        if let Ok(mut guard) = cell.try_borrow_mut() {
+            if let Some(app) = guard.as_mut() {
+                app.handle_command(cmd);
+            }
+        }
+    });
 }
