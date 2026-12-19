@@ -7,7 +7,7 @@ mod renderer;
 mod tracker;
 mod tray;
 
-use crate::config::AppConfig;
+use crate::config::{AppConfig, CliOptions};
 use crate::renderer::PreparedImage;
 use crate::tracker::WindowTracker;
 use crate::tray::{TrayCommand, TrayIcon, WM_TRAY_ICON};
@@ -217,6 +217,12 @@ fn main() {
 }
 
 fn run() -> Result<(), String> {
+    let cli = CliOptions::parse(std::env::args())?;
+    if cli.show_help {
+        println!("{}", CliOptions::help_text());
+        return Ok(());
+    }
+
     // Per-Monitor V2 DPI awareness ensures GetWindowRect, MonitorInfo, and SetWindowPos all use physical pixels.
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
@@ -229,7 +235,7 @@ fn run() -> Result<(), String> {
         }
     }
 
-    let result = run_message_loop();
+    let result = run_message_loop(cli);
 
     unsafe {
         CoUninitialize();
@@ -238,9 +244,14 @@ fn run() -> Result<(), String> {
     result
 }
 
-fn run_message_loop() -> Result<(), String> {
-    let config_path = AppConfig::default_config_path();
-    let config = AppConfig::load_or_create(&config_path)?;
+fn run_message_loop(cli: CliOptions) -> Result<(), String> {
+    let config_path = cli
+        .config_path
+        .clone()
+        .unwrap_or_else(AppConfig::default_config_path);
+
+    let mut config = AppConfig::load_or_create(&config_path)?;
+    cli.apply_to(&mut config);
 
     eprintln!("[zed-backdrop] config: {}", config_path.display());
     eprintln!(
