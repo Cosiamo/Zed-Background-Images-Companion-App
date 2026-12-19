@@ -115,6 +115,10 @@ fn default_background_color() -> String {
     "#1e1e2e".to_string()
 }
 
+fn default_window_opacity() -> f32 {
+    1.0
+}
+
 fn default_target_processes() -> Vec<String> {
     vec![
         "zed.exe".to_string(),
@@ -146,6 +150,10 @@ pub struct AppConfig {
     #[serde(default = "default_background_color")]
     pub background_color: String,
 
+    /// Overall backdrop window opacity (0.05 to 1.0). Usually kept at 1.0.
+    #[serde(default = "default_window_opacity")]
+    pub window_opacity: f32,
+
     /// Process executable names to attach backdrops behind (case-insensitive).
     #[serde(default = "default_target_processes")]
     pub target_processes: Vec<String>,
@@ -160,6 +168,7 @@ impl Default for AppConfig {
             image_opacity: default_image_opacity(),
             blur_radius: 0,
             background_color: default_background_color(),
+            window_opacity: default_window_opacity(),
             target_processes: default_target_processes(),
         }
     }
@@ -173,6 +182,11 @@ impl AppConfig {
         self.image_opacity = self.image_opacity.clamp(0.0, 1.0);
 
         self.blur_radius = self.blur_radius.min(40);
+
+        if !self.window_opacity.is_finite() {
+            self.window_opacity = default_window_opacity();
+        }
+        self.window_opacity = self.window_opacity.clamp(0.05, 1.0);
 
         if RgbColor::parse_hex(&self.background_color).is_none() {
             self.background_color = default_background_color();
