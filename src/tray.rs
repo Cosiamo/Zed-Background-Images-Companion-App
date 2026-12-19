@@ -437,3 +437,31 @@ fn create_custom_tray_icon() -> Option<HICON> {
         icon
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tray_command_ids_round_trip_without_overlap() {
+        let commands = [
+            TrayCommand::ChooseImage,
+            TrayCommand::ClearImage,
+            TrayCommand::ToggleEnabled,
+            TrayCommand::SetFit(FitMode::Cover),
+            TrayCommand::SetFit(FitMode::Contain),
+            TrayCommand::SetFit(FitMode::Fill),
+            TrayCommand::SetFit(FitMode::Center),
+            TrayCommand::SetOpacityPct(15),
+            TrayCommand::SetOpacityPct(100),
+            TrayCommand::SetBlur(0),
+            TrayCommand::SetBlur(20),
+            TrayCommand::OpenConfig,
+            TrayCommand::ReloadConfig,
+            TrayCommand::Exit,
+        ];
+        for cmd in commands {
+            assert_eq!(TrayCommand::from_id(cmd.to_id()), Some(cmd));
+        }
+    }
+}

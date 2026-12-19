@@ -371,3 +371,105 @@ OPTIONS:
     -h, --help           Print this help message"
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_hex_colors() {
+        assert_eq!(
+            RgbColor::parse_hex("#1e1e2e"),
+            Some(RgbColor {
+                r: 0x1e,
+                g: 0x1e,
+                b: 0x2e
+            })
+        );
+        assert_eq!(
+            RgbColor::parse_hex("0f8"),
+            Some(RgbColor {
+                r: 0x00,
+                g: 0xff,
+                b: 0x88
+            })
+        );
+        assert_eq!(
+            RgbColor::parse_hex("#ff8040cc"),
+            Some(RgbColor {
+                r: 0xff,
+                g: 0x80,
+                b: 0x40
+            })
+        );
+        assert_eq!(RgbColor::parse_hex("not-a-color"), None);
+    }
+
+    #[test]
+    fn config_sanitize_clamps_values() {
+        let mut cfg = AppConfig {
+            image_opacity: 2.5,
+            blur_radius: 99,
+            window_opacity: 0.0,
+            background_color: "invalid".into(),
+            target_processes: vec![],
+            ..Default::default()
+        };
+        cfg.sanitize();
+        assert_eq!(cfg.image_opacity, 1.0);
+        assert_eq!(cfg.blur_radius, 40);
+        assert_eq!(cfg.window_opacity, 0.05);
+        assert_eq!(cfg.background_color, "#1e1e2e");
+        assert!(cfg.matches_process("Zed.exe"));
+        assert!(cfg.matches_process("zed-nightly.exe"));
+        assert!(!cfg.matches_process("notepad.exe"));
+    }
+
+    #[test]
+    fn cli_parsing_and_overrides() {
+        let opts = CliOptions::parse([
+            "zed-backdrop",
+            "--image",
+            "C:\\wall.png",
+            "--fit",
+            "contain",
+            "--opacity",
+            "0.75",
+            "--blur",
+            "12",
+            "--target",
+            "notepad.exe",
+        ])
+        .expect("valid cli args");
+
+        let mut cfg = AppConfig::default();
+        opts.apply_to(&mut cfg);
+        assert_eq!(cfg.image_path, Some(PathBuf::from("C:\\wall.png")));
+        assert_eq!(cfg.fit_mode, FitMode::Contain);
+        assert!((cfg.image_opacity - 0.75).abs() < 1e-6);
+        assert_eq!(cfg.blur_radius, 12);
+        assert!(cfg.matches_process("Notepad.exe"));
+        assert!(!cfg.matches_process("zed.exe"));
+    }
+
+    #[test]
+    fn config_json_round_trip() {
+        let cfg = AppConfig {
+            enabled: false,
+            image_path: Some(PathBuf::from("C:\\images\\bg.webp")),
+            fit_mode: FitMode::Fill,
+            image_opacity: 0.55,
+            blur_radius: 8,
+            background_color: "#11111b".to_string(),
+            window_opacity: 0.95,
+            target_processes: vec!["zed.exe".to_string()],
+        };
+        let serialized = serde_json::to_string(&cfg).expect("serialize");
+        let deserialized: AppConfig = serde_json::from_str(&serialized).expect("deserialize");
+        assert_eq!(deserialized.enabled, cfg.enabled);
+        assert_eq!(deserialized.image_path, cfg.image_path);
+        assert_eq!(deserialized.fit_mode, cfg.fit_mode);
+        assert_eq!(deserialized.blur_radius, cfg.blur_radius);
+        assert_eq!(deserialized.background_color, cfg.background_color);
+    }
+}
