@@ -1,5 +1,6 @@
+use crate::backdrop_window::BackdropWindow;
 use crate::config::AppConfig;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::path::Path;
 use windows::core::PWSTR;
@@ -10,15 +11,15 @@ use windows::Win32::System::Threading::{
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetClassNameW, GetWindow, GetWindowLongW, GetWindowRect,
     GetWindowThreadProcessId, IsWindow, IsWindowVisible, GWL_EXSTYLE, GWL_STYLE, GW_OWNER,
-    WS_CHILD, WS_EX_TOOLWINDOW,
+    WS_CHILD, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
 };
 
 const MIN_WINDOW_SIZE: i32 = 120;
 const MAX_PID_CACHE_ENTRIES: usize = 256;
 
 pub struct WindowTracker {
-    /// Tracked top-level target HWNDs (`hwnd.0 as isize`).
-    tracked: HashSet<isize>,
+    /// Keyed by target HWND raw pointer value (`hwnd.0 as isize`).
+    backdrops: HashMap<isize, BackdropWindow>,
     /// Cache mapping PID -> whether process matches `config.target_processes`.
     pid_cache: HashMap<u32, bool>,
 }
@@ -26,18 +27,22 @@ pub struct WindowTracker {
 impl WindowTracker {
     pub fn new() -> Self {
         Self {
-            tracked: HashSet::new(),
+            backdrops: HashMap::new(),
             pid_cache: HashMap::new(),
         }
     }
 
     pub fn tracked_count(&self) -> usize {
-        self.tracked.len()
+        self.backdrops.len()
+    }
+
+    pub fn is_own_backdrop(&self, hwnd: HWND) -> bool {
+        self.backdrops.values().any(|b| b.hwnd() == hwnd)
     }
 
     pub fn scan_all_windows(&mut self, config: &AppConfig) {
         if !config.enabled {
-            self.tracked.clear();
+            self.hide_all();
             return;
         }
 
@@ -47,20 +52,55 @@ impl WindowTracker {
 
         let top_level = enumerate_top_level_windows();
         for hwnd in top_level {
+            if self.is_own_backdrop(hwnd) {
+                continue;
+            }
             if self.is_target_window(hwnd, config) {
-                self.tracked.insert(hwnd_key(hwnd));
+                self.attach_backdrop(hwnd);
             }
         }
 
         self.prune_dead_windows(config);
     }
 
+    pub fn hide_all(&mut self) {
+        for backdrop in self.backdrops.values_mut() {
+            backdrop.hide();
+        }
+    }
+
+    fn attach_backdrop(&mut self, target_hwnd: HWND) {
+        let key = hwnd_key(target_hwnd);
+
+        if !self.backdrops.contains_key(&key) {
+            match BackdropWindow::create() {
+                Ok(win) => {
+                    self.backdrops.insert(key, win);
+                }
+                Err(err) => {
+                    eprintln!("[zed-backdrop] {err}");
+                    return;
+                }
+            }
+        }
+
+        let mut rect = RECT::default();
+        if unsafe { GetWindowRect(target_hwnd, &mut rect) }.is_err() {
+            return;
+        }
+
+        let topmost = is_window_topmost(target_hwnd);
+        if let Some(backdrop) = self.backdrops.get_mut(&key) {
+            backdrop.sync_to_target(target_hwnd, rect, topmost);
+        }
+    }
+
     fn prune_dead_windows(&mut self, config: &AppConfig) {
-        let keys: Vec<isize> = self.tracked.iter().copied().collect();
+        let keys: Vec<isize> = self.backdrops.keys().copied().collect();
         for key in keys {
             let hwnd = key_to_hwnd(key);
             if !unsafe { IsWindow(hwnd).as_bool() } || !self.matches_target_process(hwnd, config) {
-                self.tracked.remove(&key);
+                self.backdrops.remove(&key);
             }
         }
     }
@@ -140,6 +180,11 @@ fn hwnd_key(hwnd: HWND) -> isize {
 
 fn key_to_hwnd(key: isize) -> HWND {
     HWND(key as *mut c_void)
+}
+
+fn is_window_topmost(hwnd: HWND) -> bool {
+    let ex_style = unsafe { GetWindowLongW(hwnd, GWL_EXSTYLE) } as u32;
+    (ex_style & WS_EX_TOPMOST.0) != 0
 }
 
 fn get_window_class_name(hwnd: HWND) -> String {
