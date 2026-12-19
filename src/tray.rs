@@ -29,6 +29,7 @@ pub enum TrayCommand {
     ToggleEnabled,
     SetFit(FitMode),
     SetOpacityPct(u32),
+    SetBlur(u32),
     Exit,
 }
 
@@ -43,6 +44,7 @@ impl TrayCommand {
             TrayCommand::SetFit(FitMode::Fill) => 1103,
             TrayCommand::SetFit(FitMode::Center) => 1104,
             TrayCommand::SetOpacityPct(pct) => 1200 + pct as usize,
+            TrayCommand::SetBlur(radius) => 1400 + radius as usize,
             TrayCommand::Exit => 1999,
         }
     }
@@ -57,6 +59,7 @@ impl TrayCommand {
             1103 => Some(TrayCommand::SetFit(FitMode::Fill)),
             1104 => Some(TrayCommand::SetFit(FitMode::Center)),
             1200..=1300 => Some(TrayCommand::SetOpacityPct((id - 1200) as u32)),
+            1400..=1440 => Some(TrayCommand::SetBlur((id - 1400) as u32)),
             1999 => Some(TrayCommand::Exit),
             _ => None,
         }
@@ -232,6 +235,25 @@ pub fn show_context_menu(hwnd: HWND, config: &AppConfig, tracked_count: usize) {
                 );
             }
             append_submenu(menu, opacity_menu, "Image Visibility");
+        }
+
+        // Blur submenu
+        if let Ok(blur_menu) = CreatePopupMenu() {
+            let presets: [(u32, &str); 4] = [
+                (0, "Off"),
+                (4, "Light (4px)"),
+                (10, "Medium (10px)"),
+                (20, "Heavy (20px)"),
+            ];
+            for (radius, label) in presets {
+                let flag = if config.blur_radius == radius {
+                    MF_STRING | MF_CHECKED
+                } else {
+                    MF_STRING | MF_UNCHECKED
+                };
+                append_string(blur_menu, flag, TrayCommand::SetBlur(radius).to_id(), label);
+            }
+            append_submenu(menu, blur_menu, "Blur");
         }
 
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());

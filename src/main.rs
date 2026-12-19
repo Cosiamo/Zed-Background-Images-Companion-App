@@ -53,21 +53,28 @@ impl AppState {
     fn load_configured_image(&mut self) {
         self.image_generation = self.image_generation.wrapping_add(1).max(1);
         self.prepared_image = match &self.config.image_path {
-            Some(path) => match PreparedImage::load_and_prepare(path, self.image_generation) {
-                Ok(img) => {
-                    eprintln!(
-                        "[zed-backdrop] prepared image: {} ({}x{})",
-                        path.display(),
-                        img.width,
-                        img.height
-                    );
-                    Some(img)
+            Some(path) => {
+                match PreparedImage::load_and_prepare(
+                    path,
+                    self.config.blur_radius,
+                    self.image_generation,
+                ) {
+                    Ok(img) => {
+                        eprintln!(
+                            "[zed-backdrop] prepared image: {} ({}x{}, blur={}px)",
+                            path.display(),
+                            img.width,
+                            img.height,
+                            self.config.blur_radius
+                        );
+                        Some(img)
+                    }
+                    Err(err) => {
+                        eprintln!("[zed-backdrop] {err}");
+                        None
+                    }
                 }
-                Err(err) => {
-                    eprintln!("[zed-backdrop] {err}");
-                    None
-                }
-            },
+            }
             None => None,
         };
     }
@@ -155,6 +162,13 @@ impl AppState {
                 self.config.image_opacity = (pct as f32 / 100.0).clamp(0.0, 1.0);
                 self.save_config();
                 // Pure GPU redraw — no image reload or re-upload needed.
+                self.tracker
+                    .rerender_all(self.prepared_image.as_ref(), &self.config);
+            }
+            TrayCommand::SetBlur(radius) => {
+                self.config.blur_radius = radius.min(40);
+                self.load_configured_image();
+                self.save_config();
                 self.tracker
                     .rerender_all(self.prepared_image.as_ref(), &self.config);
             }
