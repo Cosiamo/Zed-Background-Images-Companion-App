@@ -1,6 +1,6 @@
 [package]
 name = "zed-backdrop"
-version = "0.3.3"
+version = "0.4.2"
 edition = "2021"
 description = "Windows backdrop companion app that renders custom background images behind Zed editor windows"
 license = "MIT"
@@ -28,3 +28,25 @@ windows = { version = "0.58", features = [
     "Win32_UI_Shell_Common",
     "Win32_UI_WindowsAndMessaging",
 ] }
+
+# Keep image decoding & scaling fast even in `cargo run` debug builds.
+[profile.dev.package.image]
+opt-level = 3
+
+[profile.dev.package.zune-jpeg]
+opt-level = 3
+
+[profile.dev.package.png]
+opt-level = 3
+
+[profile.dev.package.flate2]
+opt-level = 3
+
+[profile.dev.package.image-webp]
+opt-level = 3
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true
